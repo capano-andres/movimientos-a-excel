@@ -1292,6 +1292,22 @@ if herramienta == TOOL_MOVIMIENTOS:
                         content = uploaded_file.getvalue().decode("latin-1")
                         transacciones, meta = parsear_archivo(content=content)
 
+                    # Importes que Mendez imprimió como "****,**" (no entraban en la columna)
+                    if meta.get('desbordes'):
+                        _fmt_m = lambda v: f"$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                        _lineas = []
+                        for _d in meta['desbordes']:
+                            _rec = ", ".join(f"{k} {_fmt_m(v)}" for k, v in _d['reconstruidos'].items())
+                            _falta = f" · **sin poder reconstruir: {', '.join(_d['sin_dato'])}**" if _d['sin_dato'] else ""
+                            _lineas.append(f"- {_d.get('comprobante', '?')} · {_d['tasa']}: "
+                                           f"{_rec or 'nada reconstruido'}{_falta}")
+                        st.warning(
+                            "**Importes demasiado grandes para el listado de Mendez.** El TXT los trae como "
+                            "`****,**` porque no entran en la columna; se reconstruyeron con el resto de los "
+                            "importes del renglón (Neto = Total − IVA − Percepción, o IVA ÷ alícuota). "
+                            "Controlalos contra el comprobante:\n\n" + "\n".join(_lineas)
+                        )
+
                     if not transacciones:
                         st.error("No se encontraron transacciones. Verificá el formato del archivo.")
                     elif asiento_anual and xls_mendez_bytes is None:
@@ -4477,6 +4493,10 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
         periodo_estrategia = st.selectbox("Frecuencia:", ["Mensual", "Varios Periodos"], index=0)
     st.markdown('</div>', unsafe_allow_html=True)
 
+    # Textos según el organismo elegido (títulos, avisos, etiquetas)
+    desc_org = {"ARBA": "IIBB BS.AS.", "AGIP": "IIBB CABA", "IVA": "IVA", "Ganancias": "GANANCIAS"}[organismo]
+    archivo_org = {"ARBA": "TXT", "AGIP": "CSV", "IVA": "XLS ARCA", "Ganancias": "XLS ARCA"}[organismo]
+
     if organismo == "IVA":
         pass  # Funcionalidad IVA activa
 
@@ -4484,6 +4504,49 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
         st.info("🚧 El cruce para **Varios Períodos** simultáneos se encuentra en desarrollo. Temporalmente usá el modo Mensual.")
         st.stop()
 
+
+    def _es_nota_credito(tipo_comp: str) -> bool:
+        """True si el tipo de comprobante es una Nota de Crédito (no confundir con
+        'Factura de Crédito Electrónica MiPyME')."""
+        t = str(tipo_comp or '').upper().strip()
+        if not t or t == 'NAN':
+            return False
+        return t.startswith('NC') or ('NOTA' in t and ('CRED' in t or 'CRÉD' in t))
+
+    def _split_pv_nro_arca(raw: str, partir: bool = True):
+        """Separa PV y Nro del "Número Comprobante" de ARCA (Mis Retenciones/Percepciones),
+        que viene con PV y Nro pegados y con ceros. Devuelve (pv, nro) sin ceros a la izquierda.
+
+            "0001-00000100"     → ("1", "100")          con guion: separa por el guion
+            "501301360585"      → ("5013", "1360585")    12 díg: PV(4) + Nro(8)
+            "0939700004415"     → ("9397", "4415")       13 díg: PV(5) + Nro(8)
+            "0050000005102842"  → ("50", "5102842")      16 díg: PV(4) + Nro(12, con 4 ceros de relleno)
+            "12345"             → ("", "12345")          corto: sólo Nro
+            "0767493003182414"  → ("", "767493003182414") 14-16 díg sin el relleno (bancos,
+                                                          seguros, "OTRO COMPROBANTE"): no es PV-Nro
+        Con partir=False (retenciones: el número es el de la OP / certificado de cada agente,
+        con formato propio) se devuelve el número entero; el matching igual reconoce
+        "20260006249" = 2026-6249 de Mendez.
+        """
+        s = str(raw or '').strip()
+        if s.lower() in ('', 'nan', 'none'):
+            return '', ''
+        if s.endswith('.0'):
+            s = s[:-2]
+        if '-' in s:
+            pv, nro = s.split('-', 1)
+            pv, nro = re.sub(r'\D', '', pv), re.sub(r'\D', '', nro)
+        else:
+            d = re.sub(r'\D', '', s)
+            if not partir:
+                pv, nro = '', d
+            elif len(d) > 13:
+                pv, nro = (d[:-12], d[-8:]) if d[-12:-8] == '0000' else ('', d)
+            elif len(d) > 8:
+                pv, nro = d[:-8], d[-8:]
+            else:
+                pv, nro = '', d
+        return pv.lstrip('0'), nro.lstrip('0') or ('0' if nro else '')
 
     # ── Función de parsing de AGIP ──────────────────────────────────────────────────
     def parsear_agip_iibb(agip_content: bytes) -> dict:
@@ -4535,21 +4598,26 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
             monto_p = float(monto_p_val or 0)
             monto_r = float(monto_r_val or 0)
             rz = str(row.get(cols_map.get('razon_social', 'Razon Social'), ''))
-            
-            if monto_p > 0:
+
+            # Montos negativos (anulaciones / devoluciones) también cuentan: antes
+            # sólo se tomaban los positivos y los negativos quedaban en $0.
+            if monto_p != 0:
                 seccion = "P"
                 monto_f = monto_p
-            elif monto_r > 0:
+            elif monto_r != 0:
                 seccion = "R"
                 monto_f = monto_r
             else:
                 seccion = "R" if 'monto_r' in cols_map else "P"
                 monto_f = 0.0
-                
+
             fecha_s = str(row.get(cols_map.get('fecha', 'Fecha Comprobante'), ''))
             nro_s = str(row.get(cols_map.get('nro', 'N Comprobante'), ''))
             tipo_c = str(row.get(cols_map.get('tipo_comp', 'Tipo Comprobante'), ''))
-            
+            # Nota de crédito informada en positivo → negativa, igual que en Mendez
+            if monto_f > 0 and _es_nota_credito(tipo_c):
+                monto_f = -monto_f
+
             pv_norm = "0"
             nro_norm = nro_s.strip()
             try:
@@ -4633,6 +4701,10 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
             seccion = "R" if 'reten' in op_raw.lower() else "P"
 
             rz = str(row.get(cols_map.get('razon_social', 'Razon Social'), '')).strip()
+            # Nota de crédito informada en positivo → negativa, igual que en Mendez
+            _tipo_nc = str(row.get(cols_map.get('tipo_comp', 'Tipo'), '')).strip()
+            if monto_f > 0 and _es_nota_credito(_tipo_nc):
+                monto_f = -monto_f
             fecha_s = str(row.get(cols_map.get('fecha', 'Fecha'), '')).strip()
             # Fecha de la retención/percepción (distinta a la fecha del comprobante)
             fecha_ret_s = str(row.get(cols_map.get('fecha_ret', ''), '')).strip()
@@ -4643,17 +4715,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
             nro_m = str(row.get(cols_map.get('nro', 'Nro'), '')).strip()
             tipo_c = str(row.get(cols_map.get('tipo_comp', 'Tipo'), '')).strip()
 
-            pv_norm = "0"
-            nro_norm = nro_m
-            try:
-                if '-' in nro_norm:
-                    pv_norm = str(int(nro_norm.split('-')[0]))
-                    nro_norm = str(int(nro_norm.split('-')[1]))
-                elif nro_norm and nro_norm not in ('', 'nan'):
-                    # Puede venir como "1234.0" si quedó algo de float
-                    nro_norm = str(int(float(nro_norm)))
-            except (ValueError, OverflowError):
-                pass
+            pv_norm, nro_norm = _split_pv_nro_arca(nro_m, partir=(seccion == "P"))
 
             registro = {
                 'tipo_reg':    seccion,
@@ -4812,8 +4874,8 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
     )
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # ── Card 02: TXT ARBA ───────────────────────────────────────────────────────────
-    st.markdown(f'<div class="card"><div class="card-label">02 · Archivo TXT {organismo}</div>', unsafe_allow_html=True)
+    # ── Card 02: Archivo del organismo ──────────────────────────────────────────────
+    st.markdown(f'<div class="card"><div class="card-label">02 · Archivo {organismo} ({archivo_org})</div>', unsafe_allow_html=True)
 
     uploaded_arba_txt_arba = st.file_uploader(
         f"Arrastrá el archivo de {organismo} o hacé click para seleccionarlo",
@@ -4925,9 +4987,12 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                             excl_mendez = ("ADUA", "I.V.A", "IVA", "GCIAS", "SIRCREB", "SIRTAC", "BCO", "BANCO")
 
                     if not registros_activos:
-                        st.warning(f"El TXT ARBA no contiene registros. Verificá el contenido del archivo.")
+                        st.warning(
+                            f"El archivo de {organismo} no contiene {label_tipo.lower()}. "
+                            f"Verificá el archivo o el tipo de deducción elegido."
+                        )
                     else:
-                        # ── 3. Extraer percepciones/retenciones Bs.As. de Mendez ─────
+                        # ── 3. Extraer percepciones/retenciones del organismo de Mendez ─────
                         with st.spinner("Cruzando por CUIT..."):
                             IVA_RATES_SET = {
                                 'Tasa 21%', 'T.21%', 'C.F.21%', 'Tasa 27%', 'T.27%',
@@ -4957,7 +5022,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                     return False
                                 return True
 
-                            # Acumular monto Bs.As. por CUIT desde Mendez
+                            # Acumular monto del organismo por CUIT desde Mendez
                             mendez_por_cuit = {}   # cuit_limpio → monto
                             mendez_detalle  = []   # registros para hoja detalle
 
@@ -5028,9 +5093,13 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                         'PV':         int(pv_m) if str(pv_m).isdigit() else pv_m,
                                         'Nro':        int(nro_m) if str(nro_m).isdigit() else nro_m,
                                         'Monto':      round(monto_bsas, 2),
+                                        # Claves internas para el matching (no van al Excel)
+                                        '_pv':        str(pv_m),
+                                        '_nro':       str(nro_m),
+                                        '_fecha':     fecha_fmt,
                                     })
 
-                            # Acumular monto por CUIT desde ARBA
+                            # Acumular monto por CUIT desde el organismo
                             arba_por_cuit = {}   # cuit_limpio → monto
                             for r in registros_activos:
                                 ck = r['cuit_limpio']
@@ -5161,8 +5230,19 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                     'Tipo Comp.':    r['tipo_comp'],
                                     _pv_col_lbl:   r.get('fecha_ret', '') if _usa_fecha_ret
                                                    else (int(r['pv_norm']) if str(r['pv_norm']).isdigit() else r['pv_norm']),
-                                    'Nro':         int(r['nro_norm']) if str(r['nro_norm']).isdigit() else r['nro_norm'],
+                                    # IVA/Ganancias: la columna PV muestra la Fecha Ret./Perc., así que el
+                                    # Nro va completo en formato estándar PPPPP-NNNNNNNN.
+                                    'Nro':         (f"{int(r['pv_norm']):05d}-{int(r['nro_norm']):08d}"
+                                                    if _usa_fecha_ret and str(r['pv_norm']).isdigit()
+                                                    and str(r['nro_norm']).isdigit()
+                                                    else int(r['nro_norm']) if str(r['nro_norm']).isdigit()
+                                                    else r['nro_norm']),
                                     'Monto':       r['monto'],
+                                    # Claves internas para el matching (no van al Excel)
+                                    '_pv':         str(r.get('pv_norm', '')),
+                                    '_nro':        str(r.get('nro_norm', '')),
+                                    '_fecha':      r['fecha'],
+                                    '_fecha_ret':  r.get('fecha_ret', ''),
                                 }
                                 for r in registros_activos
                             ]
@@ -5195,90 +5275,210 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                     _consolidados.append(_base)
                             arba_detalle_list = _consolidados
 
-                            # Índice único por registro para tracking post-matching
-                            for _i, _r in enumerate(mendez_detalle):    _r['_idx'] = _i
-                            for _i, _r in enumerate(arba_detalle_list): _r['_idx'] = _i
+                            # ═════════════════════════════════════════════════════════════
+                            # MOTOR DE MATCHING POR COMPROBANTE
+                            # 1) Normaliza PV / Nro / fecha de ambas fuentes.
+                            # 2) Agrupa Mendez por (CUIT, PV, Nro): un comprobante partido en
+                            #    varias líneas o cargado dos veces se compara por su total (el
+                            #    organismo ya viene consolidado por CUIT + Nro más arriba).
+                            # 3) Arma todas las parejas posibles de cada CUIT, las ordena por
+                            #    confianza y asigna la MEJOR (no la primera que aparece):
+                            #      N1 · mismo Nro y mismo importe (±$1)        → ✓ Ok
+                            #      N2 · mismo Nro, importe distinto            → ⚠ Dif. importe
+                            #      N3 · sin Nro, mismo importe, fecha ±5 días  → ✓ Ok (por importe)
+                            #    Lo que queda sin pareja                       → ⚠ Falta en …
+                            # ═════════════════════════════════════════════════════════════
+                            from datetime import datetime as _dt
+                            TOL_REDONDEO = 1.00
+                            DIAS_FECHA = 5
 
-                            # -------------------------------------------------------------
-                            # Matriz de Diferencias (Separada por Mendez y Organismo)
-                            # -------------------------------------------------------------
-                            lista_m_dif = []
-                            lista_a_dif = []
-                            
+                            def _fecha_d(s):
+                                s = str(s or '').strip()[:10]
+                                for _fmt in ('%d/%m/%Y', '%Y-%m-%d', '%d/%m/%y', '%d-%m-%Y'):
+                                    try:
+                                        return _dt.strptime(s, _fmt).date()
+                                    except ValueError:
+                                        pass
+                                return None
+
+                            def _norm_pv_nro(pv, nro):
+                                pv, nro = str(pv or '').strip(), str(nro or '').strip()
+                                if '-' in nro:  # "00001-00000100" en un solo campo
+                                    pv, nro = nro.split('-', 1)
+                                pv = re.sub(r'\D', '', pv).lstrip('0')
+                                nro = re.sub(r'\D', '', nro).lstrip('0')
+                                return pv, nro
+
+                            def _pv_pegado(a, b):
+                                """b trae PV + Nro en un solo número con ceros (ej. 9397-4415 vs 9397000004415)."""
+                                return bool(a['pv']) and b['nro'].startswith(a['pv']) and \
+                                    b['nro'][len(a['pv']):].lstrip('0') == a['nro']
+
+                            def _score_nro(a, b):
+                                """2 = mismo Nro (PV compatible) · 1 = coincidencia parcial · 0 = no coincide."""
+                                if not a['nro'] or not b['nro']:
+                                    return 0
+                                if a['nro'] == b['nro']:
+                                    return 2 if (not a['pv'] or not b['pv'] or a['pv'] == b['pv']) else 1
+                                if _pv_pegado(a, b) or _pv_pegado(b, a):
+                                    return 2
+                                corto, largo = sorted((a['nro'], b['nro']), key=len)
+                                # PV + Nro juntos en un mismo campo (ej. IVA: 11700025262 vs 25262)
+                                if len(corto) >= 5 and largo.endswith(corto):
+                                    return 1
+                                return 0
+
+                            def _cuit_key(rec):
+                                return str(rec.get('CUIT', '')).replace('-', '').strip()
+
+                            def _fmt_cuit(ck):
+                                return f"{ck[:2]}-{ck[2:10]}-{ck[10]}" if len(ck) == 11 else ck
+
+                            # Grupos de Mendez por (CUIT, PV, Nro)
+                            grupos_men = {}
+                            for _r in mendez_detalle:
+                                _pv, _nr = _norm_pv_nro(_r.get('_pv'), _r.get('_nro'))
+                                _key = (_cuit_key(_r), _pv, _nr) if _nr else ('_uniq_', id(_r))
+                                _g = grupos_men.setdefault(_key, {
+                                    'cuit': _cuit_key(_r), 'pv': _pv, 'nro': _nr, 'monto': 0.0,
+                                    'fechas': [f for f in [_fecha_d(_r.get('_fecha'))] if f], 'recs': [],
+                                })
+                                _g['monto'] = round(_g['monto'] + _r.get('Monto', 0), 2)
+                                _g['recs'].append(_r)
+                            grupos_men = list(grupos_men.values())
+                            # Grupos del organismo (ya consolidados por CUIT + Nro)
+                            grupos_org = []
+                            for _r in arba_detalle_list:
+                                _pv, _nr = _norm_pv_nro(_r.get('_pv'), _r.get('_nro'))
+                                # Fecha del comprobante y, si la hay, fecha de la retención/percepción
+                                # (IVA/Ganancias): Mendez puede tener cualquiera de las dos.
+                                grupos_org.append({
+                                    'cuit': _cuit_key(_r), 'pv': _pv, 'nro': _nr,
+                                    'monto': round(_r.get('Monto', 0), 2),
+                                    'fechas': [f for f in (_fecha_d(_r.get('_fecha')), _fecha_d(_r.get('_fecha_ret'))) if f],
+                                    'recs': [_r],
+                                })
+
+                            _men_x_cuit, _org_x_cuit = {}, {}
+                            for _g in grupos_men: _men_x_cuit.setdefault(_g['cuit'], []).append(_g)
+                            for _g in grupos_org: _org_x_cuit.setdefault(_g['cuit'], []).append(_g)
+
+                            pares = []  # (grupo Mendez, grupo organismo, nivel, diferencia organismo − Mendez)
                             for ck in sorted(all_cuits):
-                                m_mendez = mendez_por_cuit.get(ck, 0.0)
-                                m_arba   = arba_por_cuit.get(ck, 0.0)
-                                diff     = round(m_arba - m_mendez, 2)
-                                t_men = [x for x in mendez_detalle if str(x.get('CUIT','')).replace('-','') == ck]
-                                t_arb = [x for x in arba_detalle_list if str(x.get('CUIT','')).replace('-','') == ck]
-                                if diff != 0.0 or len(t_men) != len(t_arb):
-                                    cuit_fmt = f"{ck[:2]}-{ck[2:10]}-{ck[10]}" if len(ck) == 11 else ck
-
-                                    # Cancelar comprobantes en dos fases:
-                                    # Fase 1: priorizar coincidencia por Nro (tolera que IVA XLS
-                                    #         guarde PV+Nro juntos, ej: 11700025262 vs 25262).
-                                    # Fase 2: fallback por monto para los sin pareja por Nro.
-                                    def _nro(x):   return str(x.get('Nro', ''))
-                                    def _monto(x): return round(x.get('Monto', 0), 2)
-
-                                    def _nro_match(a, b):
-                                        sa, sb = str(a).lstrip('0'), str(b).lstrip('0')
-                                        if not sa or not sb: return sa == sb
-                                        if sa == sb: return True
-                                        # Suffix match con mínimo 5 chars para evitar falsos positivos
-                                        if len(sa) >= 5 and sb.endswith(sa): return True
-                                        if len(sb) >= 5 and sa.endswith(sb): return True
-                                        return False
-
-                                    # ── Dirección Mendez → Organismo ──────────────────────
-                                    pool_arb = list(t_arb)
-                                    sin_nro_men = []
-                                    for t in t_men:
-                                        idx = next((i for i, a in enumerate(pool_arb)
-                                                    if _nro_match(_nro(a), _nro(t)) and _monto(a) == _monto(t)), None)
-                                        if idx is not None:
-                                            pool_arb.pop(idx)
+                                gm_list = _men_x_cuit.get(ck, [])
+                                go_list = _org_x_cuit.get(ck, [])
+                                candidatos = []
+                                for im, gm in enumerate(gm_list):
+                                    for io_, go in enumerate(go_list):
+                                        s = _score_nro(gm, go)
+                                        d = round(go['monto'] - gm['monto'], 2)
+                                        dias = min((abs((fm - fo).days) for fm in gm['fechas'] for fo in go['fechas']),
+                                                   default=None)
+                                        if s and abs(d) <= TOL_REDONDEO:
+                                            nivel = 1
+                                        elif s:
+                                            nivel = 2
+                                        elif abs(d) < 0.005 and (dias is None or dias <= DIAS_FECHA):
+                                            nivel = 3
                                         else:
-                                            sin_nro_men.append(t)
-                                    for t in sin_nro_men:
-                                        idx = next((i for i, a in enumerate(pool_arb)
-                                                    if _monto(a) == _monto(t)), None)
-                                        if idx is not None:
-                                            pool_arb.pop(idx)
-                                        else:
-                                            t_copy = t.copy()
-                                            t_copy['CUIT'] = cuit_fmt
-                                            lista_m_dif.append(t_copy)
+                                            continue
+                                        candidatos.append((nivel, -s, abs(d), 99 if dias is None else dias, im, io_, d))
+                                candidatos.sort()
+                                usados_m, usados_o = set(), set()
+                                for nivel, _s, _ad, _dd, im, io_, d in candidatos:
+                                    if im in usados_m or io_ in usados_o:
+                                        continue
+                                    usados_m.add(im); usados_o.add(io_)
+                                    pares.append((gm_list[im], go_list[io_], nivel, d))
 
-                                    # ── Dirección Organismo → Mendez ──────────────────────
-                                    pool_men = list(t_men)
-                                    sin_nro_org = []
-                                    for t in t_arb:
-                                        idx = next((i for i, m in enumerate(pool_men)
-                                                    if _nro_match(_nro(m), _nro(t)) and _monto(m) == _monto(t)), None)
-                                        if idx is not None:
-                                            pool_men.pop(idx)
-                                        else:
-                                            sin_nro_org.append(t)
-                                    for t in sin_nro_org:
-                                        idx = next((i for i, m in enumerate(pool_men)
-                                                    if _monto(m) == _monto(t)), None)
-                                        if idx is not None:
-                                            pool_men.pop(idx)
-                                        else:
-                                            for orig in t.get('_original_rows', [t]):
-                                                orig_copy = orig.copy()
-                                                orig_copy['CUIT'] = cuit_fmt
-                                                lista_a_dif.append(orig_copy)
+                            # En RETENCIONES el organismo informa el Nro del certificado de retención,
+                            # no el del comprobante de Mendez: cruzar por importe + fecha es lo normal
+                            # y no se manda a revisar. En percepciones sí (debería coincidir el Nro).
+                            _ret = (tipo_default_arba == "R")
+                            ETQ_NIVEL = {1: '✓ Ok', 2: '⚠ Dif. importe', 3: '✓ Ok' if _ret else '✓ Ok (por importe)'}
+                            for gm, go, nivel, d in pares:
+                                gm['nivel'] = go['nivel'] = nivel
+                                for _r in gm['recs'] + go['recs']:
+                                    _r['_estado'] = ETQ_NIVEL[nivel]
 
+                            # Sin pareja → hojas "DE MAS EN …"
+                            lista_m_dif, lista_a_dif = [], []
+                            for _g in grupos_men:
+                                if 'nivel' not in _g:
+                                    for _r in _g['recs']:
+                                        _r['_estado'] = f'⚠ Falta en {organismo}'
+                                        _c = _r.copy(); _c['CUIT'] = _fmt_cuit(_g['cuit'])
+                                        lista_m_dif.append(_c)
+                            for _g in grupos_org:
+                                if 'nivel' not in _g:
+                                    for _r in _g['recs']:
+                                        _r['_estado'] = '⚠ Falta en Mendez'
+                                        for _orig in _r.get('_original_rows', [_r]):
+                                            _c = _orig.copy(); _c['CUIT'] = _fmt_cuit(_g['cuit'])
+                                            lista_a_dif.append(_c)
+                            lista_m_dif.sort(key=lambda x: x['CUIT'])
+                            lista_a_dif.sort(key=lambda x: x['CUIT'])
 
-                            # Estado por registro: ✓ Ok si fue emparejado, ⚠ Falta si quedó sin par
-                            _unmatched_men_idx = {r['_idx'] for r in lista_m_dif if '_idx' in r}
-                            _unmatched_arb_idx = {r['_idx'] for r in lista_a_dif if '_idx' in r}
-                            for rec in mendez_detalle:
-                                rec['_estado'] = f'⚠ Falta en {organismo}' if rec.get('_idx') in _unmatched_men_idx else '✓ Ok'
-                            for rec in arba_detalle_list:
-                                rec['_estado'] = '⚠ Falta en Mendez' if rec.get('_idx') in _unmatched_arb_idx else '✓ Ok'
+                            # Parejas a revisar → hoja "A REVISAR" (ambos importes en la misma fila)
+                            def _nro_txt(g):
+                                return f"{g['pv']}-{g['nro']}" if g['pv'] and g['nro'] else (g['nro'] or '')
+                            MOTIVOS = {
+                                1: 'Diferencia de redondeo',
+                                2: 'Mismo comprobante, importe distinto',
+                                3: 'Coincide sólo por importe (sin Nro)',
+                            }
+                            lista_revisar = []
+                            for gm, go, nivel, d in pares:
+                                if nivel == 1 and abs(d) < 0.005:
+                                    continue
+                                if nivel == 3 and _ret:
+                                    continue
+                                motivo = MOTIVOS[nivel]
+                                if len(gm['recs']) > 1:
+                                    motivo = f"Cargado {len(gm['recs'])} veces en Mendez"
+                                lista_revisar.append({
+                                    'CUIT': _fmt_cuit(gm['cuit']),
+                                    'Proveedor': cuit_proveedor.get(gm['cuit'], ''),
+                                    'Motivo': motivo,
+                                    'Nro Mendez': _nro_txt(gm),
+                                    f'Nro {label_organismo}': _nro_txt(go),
+                                    'Fecha Mendez': gm['recs'][0].get('Fecha Emision', ''),
+                                    f'Fecha {label_organismo}': go['recs'][0].get('Fecha Emision', ''),
+                                    'Importe Mendez': gm['monto'],
+                                    f'Importe {label_organismo}': go['monto'],
+                                })
+                            lista_revisar.sort(key=lambda x: (x['CUIT'], x['Motivo']))
+
+                            # ── Estado por CUIT: un único criterio para pantalla y Excel ──
+                            # ✓ OK sólo si los totales coinciden y TODOS sus comprobantes
+                            # quedaron emparejados sin advertencias. La fórmula del Excel
+                            # replica esta lógica contando los "⚠" de las hojas de detalle.
+                            _cnt_men, _cnt_org, _warn = {}, {}, {}
+                            for _r in mendez_detalle:
+                                _c = _cuit_key(_r)
+                                _cnt_men[_c] = _cnt_men.get(_c, 0) + 1
+                                if str(_r.get('_estado', '')).startswith('⚠'):
+                                    _warn[_c] = _warn.get(_c, 0) + 1
+                            for _r in arba_detalle_list:
+                                _c = _cuit_key(_r)
+                                _cnt_org[_c] = _cnt_org.get(_c, 0) + 1
+                                if str(_r.get('_estado', '')).startswith('⚠'):
+                                    _warn[_c] = _warn.get(_c, 0) + 1
+
+                            def _estado_cuit(ck):
+                                m_m = round(mendez_por_cuit.get(ck, 0.0), 2)
+                                m_a = round(arba_por_cuit.get(ck, 0.0), 2)
+                                if round(m_a - m_m, 2) == 0 and _warn.get(ck, 0) == 0:
+                                    return "✓ OK"
+                                if _cnt_men.get(ck, 0) == 0:
+                                    return "⚠ Falta en Mendez"
+                                if _cnt_org.get(ck, 0) == 0:
+                                    return f"⚠ Falta en {organismo}"
+                                return "⚠ Diferencia"
+
+                            for _fila in filas_cruce:
+                                _fila['Estado'] = _estado_cuit(_fila['CUIT'].replace('-', ''))
+                            estado_cuit_fmt = {_fila['CUIT']: _fila['Estado'] for _fila in filas_cruce}
 
                             cols_out_men = ['CUIT', 'Proveedor', 'Fecha Emision', 'Tipo Comp.', 'PV', 'Nro', 'Monto']
                             cols_out_org = ['CUIT', 'Proveedor', 'Fecha Emision', 'Tipo Comp.', _pv_col_lbl, 'Nro', 'Monto']
@@ -5294,7 +5494,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 df_mendez_det['Estado'] = ''
                             else:
                                 df_mendez_det['Estado'] = df_mendez_det['_estado'].fillna('').astype(str).replace('nan', '')
-                                df_mendez_det.drop(columns=['_idx', '_estado'], inplace=True, errors='ignore')
+                                df_mendez_det.drop(columns=['_idx', '_estado', '_pv', '_nro', '_fecha'], inplace=True, errors='ignore')
                             df_mendez_det['Cantidad'] = ''
 
                             if df_arba_det.empty:
@@ -5302,7 +5502,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 df_arba_det['Estado'] = ''
                             else:
                                 df_arba_det['Estado'] = df_arba_det['_estado'].fillna('').astype(str).replace('nan', '')
-                                df_arba_det.drop(columns=['_idx', '_estado', '_original_rows'], inplace=True, errors='ignore')
+                                df_arba_det.drop(columns=['_idx', '_estado', '_original_rows', '_pv', '_nro', '_fecha', '_fecha_ret'], inplace=True, errors='ignore')
                             df_arba_det['Cantidad'] = ''
 
 
@@ -5332,6 +5532,10 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                             <div class="stat-chip">
                                 <span class="stat-val">{len(registros_activos):,}</span>
                                 <span class="stat-lbl">Reg. {organismo}</span>
+                            </div>
+                            <div class="stat-chip">
+                                <span class="stat-val" style="color:#facc15;">{len(lista_revisar):,}</span>
+                                <span class="stat-lbl">A revisar</span>
                             </div>
                         </div>
                         """, unsafe_allow_html=True)
@@ -5418,6 +5622,8 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 n1 = len(CRUCE_HEADERS)
                                 last_arba_row = max(len(df_arba_det) + 5, 6)
                                 last_men_row  = max(len(df_mendez_det) + 5, 6)
+                                _est_col_m = get_column_letter(list(df_mendez_det.columns).index('Estado') + 1)
+                                _est_col_a = get_column_letter(list(df_arba_det.columns).index('Estado') + 1)
 
                                 ws1 = writer.book.create_sheet('Cruce x CUIT', 0)
                                 _encabezado(ws1, n1,
@@ -5464,20 +5670,28 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                     ws1.cell(row_i, 5).value = f'=C{row_i}-D{row_i}'
                                     ws1.cell(row_i, 5).number_format = FMT_MONEY
 
-                                    # F: Estado → IF anidado
+                                    # F: Estado → misma lógica que _estado_cuit: ✓ OK si los totales
+                                    #    coinciden y no hay comprobantes con "⚠" en los detalles.
+                                    def _cnt(hoja, last, extra=""):
+                                        return (
+                                            f"COUNTIFS('{hoja}'!$A$6:$A${last},A{row_i},"
+                                            f"'{hoja}'!$B$6:$B${last},\"<>*(SUBTOTAL)*\"{extra})"
+                                        )
+                                    _hm, _ho = 'Detalle Mendez', f'Detalle {organismo}'
+                                    _warn_f = (
+                                        _cnt(_hm, last_men_row, f",'{_hm}'!${_est_col_m}$6:${_est_col_m}${last_men_row},\"⚠*\"")
+                                        + "+" +
+                                        _cnt(_ho, last_arba_row, f",'{_ho}'!${_est_col_a}$6:${_est_col_a}${last_arba_row},\"⚠*\"")
+                                    )
                                     ws1.cell(row_i, 6).value = (
-                                        f'=IF(E{row_i}=0,"✓ OK",'
-                                        f'IF(D{row_i}=0,"⚠ Falta en Mendez",'
-                                        f'IF(C{row_i}=0,"⚠ Falta en {organismo}","⚠ Diferencia")))'
+                                        f'=IF(AND(ROUND(E{row_i},2)=0,{_warn_f}=0),"✓ OK",'
+                                        f'IF({_cnt(_hm, last_men_row)}=0,"⚠ Falta en Mendez",'
+                                        f'IF({_cnt(_ho, last_arba_row)}=0,"⚠ Falta en {organismo}","⚠ Diferencia")))'
                                     )
 
-                                    # Estilar fila según diferencia calculada en Python
-                                    m_a = arba_por_cuit.get(ck, 0.0)
-                                    m_m = mendez_por_cuit.get(ck, 0.0)
-                                    # Ya no usamos FILL_DIFF estatico, será condicional.
+                                    # El color lo da el formato condicional según el Estado
                                     for c in range(1, n1 + 1):
                                         cell = ws1.cell(row_i, c)
-                                        if round(m_a - m_m, 2) == 0.0: cell.fill = FILL_OK
                                         cell.alignment = CTR
                                         cell.border = THIN
 
@@ -5505,8 +5719,10 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 f_dif = FormulaRule(formula=['$F6="⚠ Diferencia"'], stopIfTrue=False, fill=FILL_YELLOW)
                                 f_fal_org = FormulaRule(formula=[f'$F6="⚠ Falta en {organismo}"'], stopIfTrue=False, fill=FILL_RED)
                                 f_fal_men = FormulaRule(formula=['$F6="⚠ Falta en Mendez"'], stopIfTrue=False, fill=FILL_ORANGE)
+                                f_ok = FormulaRule(formula=['$F6="✓ OK"'], stopIfTrue=False, fill=FILL_OK)
 
                                 _cf_last_1 = max(len(cuits_sorted) + 5, 6)
+                                ws1.conditional_formatting.add(f'A6:F{_cf_last_1}', f_ok)
                                 ws1.conditional_formatting.add(f'A6:F{_cf_last_1}', f_dif)
                                 ws1.conditional_formatting.add(f'A6:F{_cf_last_1}', f_fal_org)
                                 ws1.conditional_formatting.add(f'A6:F{_cf_last_1}', f_fal_men)
@@ -5607,6 +5823,45 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
 
 
 
+                                # ══════ Hoja 2.6: A REVISAR ══════════════════════════════════
+                                # Parejas emparejadas con advertencia: mismo comprobante con importe
+                                # distinto, coincidencia sólo por importe o diferencia de redondeo.
+                                FILL_REVISAR = PatternFill('solid', fgColor='FFEB9C')
+                                if lista_revisar:
+                                    ws_rev = writer.book.create_sheet('A REVISAR')
+                                    cols_rev = list(lista_revisar[0].keys()) + [f'Diferencia ({label_organismo} - Mendez)']
+                                    n_rev = len(cols_rev)
+                                    _encabezado(ws_rev, n_rev, 'A REVISAR · COMPROBANTES EMPAREJADOS CON ADVERTENCIA',
+                                                f'{len(lista_revisar)} parejas | {periodo}')
+                                    ws_rev.row_dimensions[4].height = 4
+                                    for ci, h in enumerate(cols_rev, 1):
+                                        ws_rev.cell(5, ci, value=h)
+                                    _estilizar_hdr(ws_rev, 5, n_rev)
+                                    i_imp_m = cols_rev.index('Importe Mendez') + 1
+                                    i_imp_o = cols_rev.index(f'Importe {label_organismo}') + 1
+                                    lm, lo = get_column_letter(i_imp_m), get_column_letter(i_imp_o)
+                                    for ri, rec in enumerate(lista_revisar, start=6):
+                                        for ci, h in enumerate(cols_rev[:-1], 1):
+                                            c = ws_rev.cell(ri, ci, value=rec.get(h, ''))
+                                            if h.startswith('Nro'):
+                                                c.number_format = '@'
+                                        ws_rev.cell(ri, n_rev, value=f'={lo}{ri}-{lm}{ri}')
+                                        if rec['Motivo'].startswith('Mismo comprobante'):
+                                            fill_r = PatternFill('solid', fgColor='FFF2CC')
+                                        elif rec['Motivo'].startswith('Coincide'):
+                                            fill_r = FILL_REVISAR
+                                        else:
+                                            fill_r = None
+                                        for ci in range(1, n_rev + 1):
+                                            c = ws_rev.cell(ri, ci)
+                                            c.alignment = CTR
+                                            c.border = THIN
+                                            if ci in (i_imp_m, i_imp_o, n_rev):
+                                                c.number_format = FMT_MONEY
+                                            if fill_r:
+                                                c.fill = fill_r
+                                    _autofit_ws(ws_rev, n_rev)
+
                                 # ══════ Hoja 3: DETALLE ORGANISMO ═══════════════════════════
                                 df_arba_det.to_excel(writer, sheet_name=f'Detalle {organismo}', index=False, startrow=4)
                                 ws2 = writer.sheets[f'Detalle {organismo}']
@@ -5647,9 +5902,9 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
 
                                     # Estado: subtotales → VLOOKUP al resumen por CUIT; filas individuales → pre-computado
                                     if is_sub:
-                                        ws2.cell(row=row_i, column=idx_match_arba).value = (
-                                            f'=IFERROR(VLOOKUP(A{row_i}, \'Cruce x CUIT\'!$A$6:$F${len(cuits_sorted)+5}, 6, 0), "")'
-                                        )
+                                        # Valor fijo = estado del CUIT (una fórmula al Cruce sería circular)
+                                        ws2.cell(row=row_i, column=idx_match_arba).value = estado_cuit_fmt.get(
+                                            ws2.cell(row=row_i, column=1).value, '')
                                     ws2.cell(row=row_i, column=idx_cant_arba).value = (
                                         f'=IF(COUNTIF(B{row_i}, "*(SUBTOTAL)*")>0, '
                                         f'COUNTIFS($A$6:$A${_last_a}, A{row_i}, $B$6:$B${_last_a}, "<>*(SUBTOTAL)*"), '
@@ -5693,6 +5948,12 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 ws2.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n2)}{_cf_last_a}', r_dif)
                                 ws2.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n2)}{_cf_last_a}', r_men)
                                 ws2.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n2)}{_cf_last_a}', r_ok)
+                                ws2.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n2)}{_cf_last_a}',
+                                    FormulaRule(formula=[f'${str_col}6="⚠ Dif. importe"'], stopIfTrue=False, fill=FILL_YELLOW))
+                                ws2.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n2)}{_cf_last_a}',
+                                    FormulaRule(formula=[f'${str_col}6="✓ Ok (por importe)"'], stopIfTrue=False, fill=FILL_REVISAR))
+                                ws2.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n2)}{_cf_last_a}',
+                                    FormulaRule(formula=[f'${str_col}6="⚠ Falta en {organismo}"'], stopIfTrue=False, fill=FILL_ORANGE))
 
 
 
@@ -5702,8 +5963,8 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 ws3 = writer.sheets['Detalle Mendez']
                                 n3 = len(df_mendez_det.columns)
                                 _encabezado(ws3, n3,
-                                    'DETALLE MENDEZ · IIBB BS.AS.',
-                                    f'{len(mendez_detalle)} registros con percepción/retención Bs.As. | {periodo}'
+                                    f'DETALLE MENDEZ · {desc_org} · {label_tipo.upper()}',
+                                    f'{len(mendez_detalle)} registros con {label_tipo.lower()} de {desc_org} | {periodo}'
                                 )
                                 ws3.row_dimensions[4].height = 4
                                 _estilizar_hdr(ws3, 5, n3, fill=PatternFill('solid', fgColor='2E75B6'))
@@ -5734,9 +5995,9 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
 
                                     # Estado: subtotales → VLOOKUP al resumen por CUIT; filas individuales → pre-computado
                                     if is_sub:
-                                        ws3.cell(row=row_i, column=idx_match_men).value = (
-                                            f'=IFERROR(VLOOKUP(A{row_i}, \'Cruce x CUIT\'!$A$6:$F${len(cuits_sorted)+5}, 6, 0), "")'
-                                        )
+                                        # Valor fijo = estado del CUIT (una fórmula al Cruce sería circular)
+                                        ws3.cell(row=row_i, column=idx_match_men).value = estado_cuit_fmt.get(
+                                            ws3.cell(row=row_i, column=1).value, '')
                                     ws3.cell(row=row_i, column=idx_cant_men).value = (
                                         f'=IF(COUNTIF(B{row_i}, "*(SUBTOTAL)*")>0, '
                                         f'COUNTIFS($A$6:$A${_last_m}, A{row_i}, $B$6:$B${_last_m}, "<>*(SUBTOTAL)*"), '
@@ -5780,6 +6041,12 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 ws3.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n3)}{_cf_last_m}', r_dif_m)
                                 ws3.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n3)}{_cf_last_m}', r_org_m)
                                 ws3.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n3)}{_cf_last_m}', r_ok_m)
+                                ws3.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n3)}{_cf_last_m}',
+                                    FormulaRule(formula=[f'${str_col_m}6="⚠ Dif. importe"'], stopIfTrue=False, fill=FILL_YELLOW))
+                                ws3.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n3)}{_cf_last_m}',
+                                    FormulaRule(formula=[f'${str_col_m}6="✓ Ok (por importe)"'], stopIfTrue=False, fill=FILL_REVISAR))
+                                ws3.conditional_formatting.add(f'A6:{openpyxl.utils.get_column_letter(n3)}{_cf_last_m}',
+                                    FormulaRule(formula=[f'${str_col_m}6="⚠ Falta en Mendez"'], stopIfTrue=False, fill=FILL_ORANGE))
 
 
 
@@ -5805,7 +6072,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
 
 
     elif uploaded_arba_txt_mendez and not uploaded_arba_txt_arba:
-        st.markdown("""
+        st.markdown(f"""
         <div style="
             text-align: center;
             padding: 2rem 1rem;
@@ -5814,7 +6081,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
             color: #6b7280;
             letter-spacing: 0.12em;
         ">
-            FALTA EL TXT ARBA · SUBILO EN EL PASO 02
+            FALTA EL ARCHIVO {organismo.upper()} · SUBILO EN EL PASO 02
         </div>
         """, unsafe_allow_html=True)
 
@@ -5833,7 +6100,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
         """, unsafe_allow_html=True)
 
     else:
-        st.markdown("""
+        st.markdown(f"""
         <div style="
             text-align: center;
             padding: 2rem 1rem;
@@ -5842,7 +6109,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
             color: #6b7280;
             letter-spacing: 0.12em;
         ">
-            SUBÍ AMBOS ARCHIVOS · TXT MENDEZ + TXT ARBA
+            SUBÍ AMBOS ARCHIVOS · TXT MENDEZ + ARCHIVO {organismo.upper()}
         </div>
         """, unsafe_allow_html=True)
 

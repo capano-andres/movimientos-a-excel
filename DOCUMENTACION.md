@@ -200,6 +200,16 @@ RE_MONTO = re.compile(r'-?[\d]+(?:\.[\d]{3})*,\d{2}')
 
 Captura montos en formato argentino: `1.234,56` o `-1.234,56`. Los puntos son separadores de miles, la coma es separador decimal.
 
+**Importes desbordados (`****,**`)** — `RE_MONTO_O_DESBORDE` / `_leer_montos()`:
+
+Cuando un importe no entra en la columna del listado (más de 10 cifras enteras, ej. un neto de 30.636.000.000), Mendez imprime asteriscos: `T.10.5%   **********,** 3216780000,00   0,00 **********,**`. Antes el parser no los reconocía: los asteriscos quedaban pegados al nombre de la alícuota (columna `T.10.5%   **********,**`, que el asiento no reconocía) y los importes se corrían un lugar (el IVA caía como neto y el neto real se perdía). Pasaba igual al limpiar y en el asiento.
+
+Ahora `**…,**` cuenta como un importe más (mantiene las posiciones neto / IVA / percepción / total) y se reconstruye con los demás del renglón, en dos pasadas:
+- Neto = Total − IVA − Percepción (si el total está), o Neto = IVA ÷ alícuota (la alícuota sale del texto de la tasa: `T.10.5%` → 10,5 %).
+- IVA = Neto × alícuota; Percepción = Total − Neto − IVA; Total = Neto + IVA + Percepción.
+
+Cada caso queda en `meta['desbordes']` (comprobante, tasa, importes reconstruidos y los que no se pudieron reconstruir) y la herramienta 1 lo muestra en un `st.warning` para controlarlo contra el comprobante. Caso real: Desarrollos Inmobiliarios TS2 03/2026, Cooperativa de Trabajo FC 2-266 (neto 30.636.000.000) y NC 2-17 (neto 29.739.000.000).
+
 #### `RE_IGNORE` — Líneas a ignorar
 [extractor_movimientos.py:L111-L137](file:///c:/Users/capan/Desktop/Trabajo/movimientos-a-excel/extractor_movimientos.py#L111-L137)
 
@@ -501,6 +511,16 @@ Después del asiento principal, **sólo si el período tiene IVA de NCs**, se ag
 - HABER: `A DEBITO FISCAL IVA` con la misma fórmula `=B{restit_row}`.
 
 Si no hay NCs en el período, el bloque de Restitución no se escribe.
+
+**Asiento anual (TXT anual + XLS Mendez → una hoja por mes)** — `asignar_mes_por_xls_mendez()` en `extractor_movimientos.py`:
+
+El TXT anual sólo trae el **día** de cada comprobante; el mes se toma del XLS de Mendez cruzando por la clave `Tipo|PV|Nro|CUIT`. Una misma clave puede aparecer **en meses distintos**:
+- gastos bancarios cargados con PV = mes y Nro = año (ej. `00007-00002025` en julio-25 y otra vez el 01/06/2026);
+- una percepción cargada aparte con el número de la factura (factura el 29/04, percepción IIBB CABA el 01/05).
+
+Por eso se guardan **todas** las filas del XLS de cada clave y, si hay más de una, se elige la que coincide en **día** (+2) y **alícuota/concepto** (`Tasa` del TXT vs `Tasa IVA` del XLS, +1); cada fila se usa una sola vez. Antes se tomaba siempre la primera fila de la clave, y en el caso del Fideicomiso Rolex (ejercicio 07/2025-06/2026) 16 comprobantes caían en el mes equivocado (los gastos bancarios del 01/06 repartidos en julio-mayo y la percepción IIBB del 01/05 en abril). Verificado: los 837 comprobantes quedan en un mes donde el XLS tiene esa clave con el mismo día.
+
+Si el CUIT del TXT está vacío o corrupto, se busca sin CUIT y sólo se asigna si todas las filas encontradas son del mismo mes; si no, va a la hoja **Sin Asignar**.
 
 ##### 9-11. Hojas de cruce ARCA
 
@@ -936,9 +956,11 @@ Cruza y concilia los comprobantes de retenciones/percepciones fiscales originado
 5. Acumula montos por CUIT desde ambas fuentes → `mendez_por_cuit`, `arba_por_cuit`.
 6. Busca las razones sociales faltantes (CUITs que no están en Mendez ni traen nombre en el padrón del organismo) en el **padrón de ARCA** con `obtener_razon_social_arca()` (usa `arca_padron.consultar_cuit`, ver herramienta 13; cacheado con `st.cache_data`). Aplica a **todos los organismos** (antes sólo ARBA, vía CuitOnline). Se marcan como `Nombre (ARCA)`; si el CUIT no existe en ARCA queda `⚠ SIN PROVEEDOR`. Si falla la autenticación o la conexión se corta la búsqueda y se muestra un `st.warning`. Sin certificado configurado en los Secrets, los faltantes quedan `⚠ SIN PROVEEDOR`.
 7. **Consolida registros divididos del organismo** (ver siguiente sección).
-8. **Aplica matching en dos fases por CUIT** (ver siguiente sección).
-9. **Computa Estado por registro** (✓ Ok / ⚠ Falta) en base al resultado del matching.
-10. Genera Excel con hasta **5 hojas**.
+8. **Empareja comprobante por comprobante con el motor de matching** (ver siguiente sección).
+9. **Computa el Estado** por comprobante y por CUIT con un único criterio (pantalla = Excel).
+10. Genera Excel con hasta **6 hojas**.
+
+**Signos:** en Mendez las NC se invierten a negativo. En AGIP y en el XLS de IVA/Ganancias, una **Nota de Crédito informada en positivo** se pasa a negativo (`_es_nota_credito()`: tipo que empieza con "NC" o contiene "NOTA" + "CRED"; no confunde la "Factura de Crédito Electrónica MiPyME"). AGIP toma también los **montos negativos** (anulaciones); antes quedaban en $0.
 
 **Consolidación de registros divididos del organismo:**
 
@@ -948,38 +970,43 @@ A veces ARCA (y otros organismos) divide una misma percepción en varios registr
 - **Excepción Bancos**: si el `Proveedor` contiene "BANCO" (case-insensitive), los registros se mantienen separados — los bancos informan percepciones de forma especial y deben verse como movimientos individuales.
 - Aplica a **todos los organismos** (IVA, Ganancias, ARBA, AGIP).
 
-**Algoritmo de matching en dos fases:**
+**Motor de matching por comprobante:**
 
-Sólo se ejecuta para CUITs con `diff != 0` o cantidades distintas en ambas fuentes. Para cada CUIT:
+1. **Normalización.** Cada registro guarda claves internas `_pv`, `_nro`, `_fecha` (y `_fecha_ret` en IVA/Ganancias), que no van al Excel. PV y Nro se dejan sólo con dígitos y sin ceros; si el Nro viene como `"00001-00000100"` se separa.
+   - **XLS de ARCA (IVA/Ganancias)**: el "Número Comprobante" trae PV y Nro pegados con ceros. `_split_pv_nro_arca()` lo separa tomando **los últimos 8 dígitos como Nro**: 12 díg = PV(4)+Nro(8) (`501301360585` → 5013-1360585), 13 díg = PV(5)+Nro(8) (`0939700004415` → 9397-4415), 16 díg con 4 ceros de relleno = PV(4)+Nro(12) (`0050000005102842` → 50-5102842). Los de 14-16 dígitos **sin** ese relleno (bancos, seguros, "OTRO COMPROBANTE") quedan enteros. En el Excel el Nro se muestra como `PPPPP-NNNNNNNN`. Verificado con Transportes Anan 03/2026: los 36 comprobantes presentes en ambos archivos dan el mismo PV-Nro que Mendez.
+   - **Retenciones**: el número es el de la orden de pago / certificado de cada agente (formatos propios), así que **no se parte**; el matching igual reconoce `20260006249` = 2026-6249 de Mendez (PV + Nro pegados).
+   - Los **tiques factura** (TF) pueden informarse a ARCA con otro número (ej. Pan American `2000650762` vs `5253-23442` en Mendez): no hay forma de deducirlo y cruzan por importe + fecha.
+2. **Agrupación de Mendez por `(CUIT, PV, Nro)`.** Un comprobante cargado en varias líneas o **dos veces** se compara por su total contra el organismo (el organismo ya viene consolidado).
+3. **Coincidencia de número** (`_score_nro`): 2 = mismo Nro (PV compatible) o **PV + Nro pegados con ceros** en un solo campo (`9397-4415` = `9397000004415`); 1 = mismo Nro con PV distinto o coincidencia por sufijo de ≥ 5 dígitos (`11700025262` vs `25262`); 0 = no coincide.
+4. **Niveles**, para todas las parejas posibles de cada CUIT:
 
-- **Fase 1 (estricta)**: empareja Mendez ↔ Organismo cuando coinciden **Nro AND Monto exacto**. Usa `_nro_match()` que tolera diferencias de formato del Nro: `"11700025262"` (IVA XLS, PV+Nro concatenados) coincide con `"25262"` (Mendez) vía sufijo (mínimo 5 chars para evitar falsos positivos).
-- **Fase 2 (fallback)**: los registros sin par por Nro se intentan emparejar por **Monto exacto**. Sirve para casos donde el Nro nunca matcheó pero el monto sí.
-- **DE MAS**: los registros que no se emparejaron en ninguna fase van a `lista_m_dif` (sobrantes en Mendez) o `lista_a_dif` (sobrantes en el organismo).
+   | Nivel | Condición | Estado del comprobante | ¿A REVISAR? |
+   |---|---|---|---|
+   | N1 | Nro coincide y \|importe\| ≤ $1 (`TOL_REDONDEO`) | `✓ Ok` | Sólo si difiere en centavos ("Diferencia de redondeo") |
+   | N2 | Nro coincide, importe distinto | `⚠ Dif. importe` | Sí ("Mismo comprobante, importe distinto" o "Cargado N veces en Mendez") |
+   | N3 | Nro no coincide, mismo importe y fecha a ≤ 5 días (`DIAS_FECHA`; se compara contra fecha del comprobante y fecha de retención/percepción) | Percepciones: `✓ Ok (por importe)` · Retenciones: `✓ Ok` | Percepciones: sí ("Coincide sólo por importe") · Retenciones: no |
+   | — | Sin pareja | `⚠ Falta en Mendez` / `⚠ Falta en [Organismo]` | No (va a las hojas DE MAS) |
 
-> [!IMPORTANT]
-> La Fase 1 exige **monto exacto**. Diferencias de centavos no consolidan — los comprobantes con cent-diff caen a "DE MAS" en ambas hojas para que el usuario los revise manualmente.
+   En **retenciones** el organismo informa el Nro del **certificado de retención**, que nunca coincide con el comprobante de Mendez: por eso N3 es el cruce normal y no se manda a revisar.
+5. **Asignación de la mejor pareja.** Los candidatos se ordenan por (nivel, coincidencia de Nro, diferencia de importe, distancia de fechas) y se asignan de mayor a menor confianza; cada comprobante se usa una sola vez. Así, dos comprobantes con el mismo importe no se cruzan mal si uno coincide por Nro.
+6. Se ejecuta para **todos los CUITs** (antes sólo para los que tenían diferencia de totales).
 
-> [!NOTE]
-> El matching se ejecuta en **ambas direcciones** (Mendez→Organismo y Organismo→Mendez) usando pools mutables independientes, para garantizar que cada lado reporte sus propios sobrantes correctamente.
+**Estado por CUIT (`_estado_cuit`, igual en pantalla y Excel):** `✓ OK` si los totales coinciden (redondeado a centavos) **y** ningún comprobante del CUIT quedó con `⚠`; si no, `⚠ Falta en Mendez` (no hay comprobantes en Mendez), `⚠ Falta en [Organismo]` (no los hay en el organismo) o `⚠ Diferencia`. La columna Estado de "Cruce x CUIT" es una fórmula que replica esta lógica con `ROUND` y `COUNTIFS(… "⚠*")` sobre las columnas Estado de las hojas de detalle.
 
 **Hojas generadas:**
 
 | Hoja | Contenido | Condición |
 |------|-----------|-----------|
-| **Cruce x CUIT** | Tabla resumen: Total organismo vs Total Mendez, Diferencia, Estado por CUIT | Siempre |
-| **Detalle [Organismo]** | Fila por comprobante del organismo con Estado por fila (✓ Ok / ⚠ Falta) | Siempre |
-| **Detalle Mendez** | Fila por comprobante de Mendez con Estado por fila | Siempre |
-| **DE MAS EN MENDEZ** | Mini-tablas por CUIT de comprobantes en Mendez sin contraparte en el organismo | Solo si hay diferencias |
-| **DE MAS EN [ORGANISMO]** | Mini-tablas por CUIT de comprobantes del organismo sin contraparte en Mendez | Solo si hay diferencias |
+| **Cruce x CUIT** | Total organismo vs Total Mendez, Diferencia y Estado por CUIT (fórmulas) | Siempre |
+| **DE MAS EN MENDEZ (CONTROLAR)** | Mini-tablas por CUIT de comprobantes de Mendez **sin pareja** | Si hay |
+| **DE MAS EN [ORGANISMO] (PROCESAR)** | Mini-tablas por CUIT de comprobantes del organismo **sin pareja** | Si hay |
+| **A REVISAR** | Una fila por pareja emparejada con advertencia: Motivo, Nro / Fecha / Importe de cada lado y Diferencia (fórmula) | Si hay |
+| **Detalle [Organismo]** | Fila por comprobante del organismo con su Estado | Siempre |
+| **Detalle Mendez** | Fila por comprobante de Mendez con su Estado | Siempre |
 
-**Estado por registro en hojas Detalle:**
+Los comprobantes con **importe distinto** ya no aparecen partidos en las dos hojas DE MAS: quedan en **A REVISAR** con ambos importes en la misma fila. En pantalla se agrega el indicador **"A revisar"**.
 
-Cada fila individual en `Detalle [Organismo]` y `Detalle Mendez` muestra su propio estado, computado en Python tras el matching:
-- `✓ Ok` → el registro tiene su par en la otra fuente (matcheó por Fase 1 o Fase 2)
-- `⚠ Falta en Mendez` → registro del organismo sin par en Mendez
-- `⚠ Falta en [Organismo]` → registro de Mendez sin par en el organismo
-
-Las **filas subtotal por CUIT** muestran el estado a nivel CUIT (vía `VLOOKUP` a la hoja "Cruce x CUIT").
+**Estado por registro en hojas Detalle:** `✓ Ok`, `✓ Ok (por importe)` (amarillo claro), `⚠ Dif. importe` (amarillo), `⚠ Falta en Mendez` / `⚠ Falta en [Organismo]`. Las **filas subtotal por CUIT** muestran el estado del CUIT como **valor fijo** (una fórmula hacia "Cruce x CUIT" sería circular, porque el Estado del Cruce cuenta los `⚠` de los detalles).
 
 **Hojas DE MAS — formato de mini-tabla por CUIT** (`_escribir_por_cuit()`):
 

@@ -167,21 +167,68 @@ def parse_monto(s: str) -> float:
     return float(s)
 
 
+# Importe o "desborde": cuando un importe no entra en la columna del listado,
+# Mendez imprime asteriscos (ej. "**********,**" para un neto de 11 cifras).
+RE_MONTO_O_DESBORDE = re.compile(r'-?\d+(?:\.\d{3})*,\d{2}|-?\*+,\*+')
+
+# Importes desbordados detectados en el último parsear_archivo() (se copian a meta['desbordes'])
+_DESBORDES: list[dict] = []
+
+
+def _alicuota_de_tasa(tasa: str):
+    """'T.10.5%' → 0.105, 'Tasa 21%' → 0.21, 'C.F.10,5%' → 0.105. None si no hay %."""
+    m = re.search(r'(\d+(?:[.,]\d+)?)\s*%', tasa or '')
+    if not m:
+        return None
+    a = float(m.group(1).replace(',', '.')) / 100
+    return a if a > 0 else None
+
+
+def _leer_montos(texto: str):
+    """Separa la etiqueta (tasa / concepto) de los hasta 4 importes (neto, iva,
+    percepción, total). Si alguno vino desbordado ("****,**") lo reconstruye a
+    partir de los demás y registra el caso en _DESBORDES para avisar al usuario."""
+    toks = list(RE_MONTO_O_DESBORDE.finditer(texto))
+    etiqueta = texto[:toks[0].start()].strip() if toks else texto.strip()
+    vals = [None if '*' in t.group() else parse_monto(t.group()) for t in toks[:4]]
+    vals += [0.0] * (4 - len(vals))
+
+    if any(v is None for v in vals):
+        neto, iva, perc, total = vals
+        alic = _alicuota_de_tasa(etiqueta)
+        for _ in range(2):  # dos pasadas: un dato reconstruido puede habilitar otro
+            if neto is None and None not in (total, iva, perc) and total:
+                neto = round(total - iva - perc, 2)
+            if neto is None and iva is not None and alic:
+                neto = round(iva / alic, 2)
+            if iva is None and neto is not None and alic:
+                iva = round(neto * alic, 2)
+            if perc is None and None not in (total, neto, iva) and total:
+                perc = round(total - neto - iva, 2)
+            if total is None and None not in (neto, iva, perc):
+                total = round(neto + iva + perc, 2)
+        reconstruidos = {n: v for n, v, orig in zip(('Neto', 'IVA', 'Percepción', 'Total'),
+                                                     (neto, iva, perc, total), vals)
+                         if orig is None and v is not None}
+        sin_dato = [n for n, v in zip(('Neto', 'IVA', 'Percepción', 'Total'), (neto, iva, perc, total))
+                    if v is None]
+        _DESBORDES.append({
+            'tasa': etiqueta,
+            'reconstruidos': reconstruidos,
+            'sin_dato': sin_dato,
+            'linea': texto.strip(),
+        })
+        vals = [0.0 if v is None else v for v in (neto, iva, perc, total)]
+
+    return etiqueta, vals
+
+
 def extraer_montos_resto(resto: str):
     """
     Del 'resto' de la línea principal, extrae la Tasa y los 4 montos.
     Retorna: (tasa_str, neto, iva, percepcion, total)
     """
-    montos = RE_MONTO.findall(resto)
-    
-    # Determinar la tasa
-    tasa_str = resto.split(montos[0])[0].strip() if montos else resto.strip()
-    
-    neto = parse_monto(montos[0]) if len(montos) >= 1 else 0.0
-    iva = parse_monto(montos[1]) if len(montos) >= 2 else 0.0
-    percepcion = parse_monto(montos[2]) if len(montos) >= 3 else 0.0
-    total = parse_monto(montos[3]) if len(montos) >= 4 else 0.0
-    
+    tasa_str, (neto, iva, percepcion, total) = _leer_montos(resto)
     return tasa_str, neto, iva, percepcion, total
 
 
@@ -190,14 +237,7 @@ def extraer_montos_continuacion(contenido: str):
     De una línea de continuación extrae concepto y montos.
     Retorna: (concepto, neto, iva, percepcion, total_parcial)
     """
-    montos = RE_MONTO.findall(contenido)
-    concepto = contenido.split(montos[0])[0].strip() if montos else contenido.strip()
-    
-    neto = parse_monto(montos[0]) if len(montos) >= 1 else 0.0
-    iva = parse_monto(montos[1]) if len(montos) >= 2 else 0.0
-    percepcion = parse_monto(montos[2]) if len(montos) >= 3 else 0.0
-    total = parse_monto(montos[3]) if len(montos) >= 4 else 0.0
-    
+    concepto, (neto, iva, percepcion, total) = _leer_montos(contenido)
     return concepto, neto, iva, percepcion, total
 
 
@@ -221,7 +261,15 @@ def parsear_archivo(path: Path = None, content: str = None) -> tuple[list[dict],
     lines = content.splitlines()
     transacciones = []
     current = None
-    
+    _DESBORDES.clear()
+
+    def _anotar_desbordes():
+        """Asocia los importes desbordados recién leídos al comprobante en curso."""
+        for d in _DESBORDES:
+            if 'comprobante' not in d and current:
+                d['comprobante'] = (f"{current['Tipo']} {current['Numero']} · {current['Proveedor']} "
+                                    f"(día {current['Fecha']})")
+
     # Metadata del contribuyente
     meta = {
         'razon_social': '',
@@ -250,6 +298,7 @@ def parsear_archivo(path: Path = None, content: str = None) -> tuple[list[dict],
             meta['periodo'] = limpiar_para_excel(periodo_raw)
 
     for line in lines:
+        _anotar_desbordes()
         linea = limpiar_control(line)
         
         # Ignorar líneas de encabezado, separadores, subtotales, etc.
@@ -374,9 +423,13 @@ def parsear_archivo(path: Path = None, content: str = None) -> tuple[list[dict],
             continue
     
     # Guardar última transacción si existe
+    _anotar_desbordes()
     if current:
         transacciones.append(current)
-    
+
+    # Importes que Mendez imprimió como "****,**" (no entraban en la columna) y se reconstruyeron
+    meta['desbordes'] = [dict(d) for d in _DESBORDES]
+
     return transacciones, meta
 
 
@@ -2151,9 +2204,19 @@ def asignar_mes_por_xls_mendez(transacciones: list[dict], xls_source) -> tuple[l
                                   ('Numero', col_numero), ('C.U.I.T.', col_cuit)] if not v]
         raise ValueError(f"El XLS Mendez no tiene las columnas esperadas: faltan {faltan}")
 
-    fecha_por_clave: dict[str, tuple[int, int]] = {}
-    # Lookup auxiliar sin CUIT (lista de hits para detectar ambiguedad)
-    fecha_por_pv_nro: dict[str, list[tuple[int, int]]] = {}
+    col_tasa = _col('Tasa IVA', 'Tasa')
+
+    def _norm_tasa(v) -> str:
+        return re.sub(r'[\s.]', '', str(v or '')).upper()
+
+    # Una misma clave puede repetirse en MESES DISTINTOS: p.ej. gastos bancarios
+    # cargados con PV = mes y Nro = año (00007-00002025 en jul-25 y otra vez el
+    # 01/06/2026), o una percepción cargada aparte con el número de la factura
+    # (factura el 29/04, percepción IIBB el 01/05). Por eso se guardan TODAS las
+    # filas de cada clave y se elige la que coincide en día y alícuota/concepto.
+    filas_por_clave: dict[str, list[dict]] = {}
+    # Lookup auxiliar sin CUIT (para CUIT vacío/corrupto en el TXT)
+    filas_por_pv_nro: dict[str, list[dict]] = {}
     for _, row in df_xls.iterrows():
         fecha_raw = row[col_fecha]
         if pd.isna(fecha_raw):
@@ -2165,38 +2228,58 @@ def asignar_mes_por_xls_mendez(transacciones: list[dict], xls_source) -> tuple[l
                 fecha_dt = pd.to_datetime(fecha_raw, dayfirst=True, errors='coerce')
                 if pd.isna(fecha_dt):
                     continue
-                mes, anio = int(fecha_dt.month), int(fecha_dt.year)
+                dia, mes, anio = int(fecha_dt.day), int(fecha_dt.month), int(fecha_dt.year)
             except Exception:
                 continue
         else:
-            mes, anio = int(m.group(2)), int(m.group(3))
+            dia, mes, anio = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        fila = {
+            'dia': dia, 'mes': mes, 'anio': anio,
+            'tasa': _norm_tasa(row[col_tasa]) if col_tasa else '',
+            'usada': False,
+        }
         clave = _clave_cruce_mendez_desde_xls(row[col_tc], row[col_numero], row[col_cuit])
-        fecha_por_clave.setdefault(clave, (mes, anio))
-        # Clave corta (sin CUIT) para fallback ante CUIT corrupto en el TXT
+        filas_por_clave.setdefault(clave, []).append(fila)
         clave_corta = '|'.join(clave.split('|')[:3])
-        fecha_por_pv_nro.setdefault(clave_corta, []).append((mes, anio))
+        filas_por_pv_nro.setdefault(clave_corta, []).append(fila)
+
+    def _elegir(filas: list[dict], t: dict) -> dict:
+        """Elige la fila del XLS que corresponde a la transacción del TXT.
+        Con una sola fila (el caso normal) la devuelve. Con varias, puntúa por
+        día igual (+2) y alícuota/concepto igual (+1), prefiere las no usadas
+        por otra transacción y, a igualdad, la primera."""
+        if len(filas) == 1:
+            return filas[0]
+        try:
+            dia_t = int(str(t.get('Fecha', '')).strip())
+        except ValueError:
+            dia_t = None
+        tasa_t = _norm_tasa(t.get('Tasa', ''))
+
+        def _score(f):
+            return (2 if dia_t is not None and f['dia'] == dia_t else 0) + \
+                   (1 if tasa_t and f['tasa'] == tasa_t else 0)
+        libres = [f for f in filas if not f['usada']] or filas
+        return max(libres, key=_score)  # max devuelve la primera ante empate
 
     con_mes, sin_mes = [], []
     for t in transacciones:
         clave = _clave_cruce_mendez_desde_txt(t)
-        if clave in fecha_por_clave:
-            mes, anio = fecha_por_clave[clave]
-        else:
+        filas = filas_por_clave.get(clave)
+        if not filas:
             # Fallback: si el CUIT del TXT esta vacio o corrupto, probar sin CUIT
             cuit_txt = (t.get('CUIT') or '').replace('-', '').strip()
-            if not cuit_txt:
-                clave_corta = '|'.join(clave.split('|')[:3])
-                hits = fecha_por_pv_nro.get(clave_corta, [])
-                if len(hits) == 1:
-                    mes, anio = hits[0]
-                else:
-                    sin_mes.append(t)
-                    continue
+            hits = filas_por_pv_nro.get('|'.join(clave.split('|')[:3]), []) if not cuit_txt else []
+            # Sin CUIT sólo es seguro si todas las filas son del mismo mes
+            if hits and len({(f['mes'], f['anio']) for f in hits}) == 1:
+                filas = hits
             else:
                 sin_mes.append(t)
                 continue
-        t['Mes'] = mes
-        t['Anio'] = anio
+        fila = _elegir(filas, t)
+        fila['usada'] = True
+        t['Mes'] = fila['mes']
+        t['Anio'] = fila['anio']
         con_mes.append(t)
     return con_mes, sin_mes
 
