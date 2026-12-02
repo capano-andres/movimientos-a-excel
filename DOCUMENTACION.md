@@ -637,7 +637,7 @@ La aplicación tiene un tema oscuro personalizado ("dark mode premium") con vari
 
 **La herramienta principal.** Flujo:
 1. Sube archivo `.txt` o `.prn`
-2. Elige modo: Solo Movimientos / Con Resúmenes / Cruce ARCA / Cruce ARCA (Anual) / Asiento Contable
+2. Elige modo: Solo Movimientos / Con Resúmenes / Cruce ARCA / Cruce ARCA (Anual) / Asiento Contable / Asiento Contable Anualizado / Asiento de Sueldos (mensual)
 3. Si es cruce ARCA (mensual o anual): sube `.zip` de ARCA
 4. Parsea → genera Excel → descarga
 
@@ -665,6 +665,19 @@ La aplicación tiene un tema oscuro personalizado ("dark mode premium") con vari
 
 > [!NOTE]
 > **Round-trip del .zip de Faltantes**: al subir el .zip de ARCA, la app parsea el CSV interno **dos veces** desde el mismo `csv_text`: una con la limpieza/renombrado habitual (que alimenta el Excel) y otra "cruda" con `pd.read_csv(..., dtype=str, keep_default_na=False)` para preservar valores como strings sin reformateo. Después del cruce, las filas faltantes se identifican por la columna Auxiliar de la vista renombrada y se mapean por índice a la vista cruda, que se reserializa con el mismo `sep` y `lineterminator='\n'` y se empaqueta con el `csv_basename` original. El helper que arma el set Auxiliar del SISTEMA es `construir_sistema_aux_set(transacciones)` ([extractor_movimientos.py](extractor_movimientos.py)).
+
+**Modo "Asiento de Sueldos (mensual)"** (agregado el 02/12/2026; módulo [asiento_sueldos.py](asiento_sueldos.py), UI `render_asiento_sueldos()` en [app.py](app.py)). No usa el TXT de Mendez: al elegirlo, la card 01 pide los **dos PDF de ARCA · Declaración en línea** del período:
+
+- **Formulario F.931** (`ver_formulario.aspx`) → `parsear_f931_pdf()`: aportes y contribuciones S.S./O.S. (a1, a3, b1, b3 detracción art. 23 Ley 27.541, subtotales), retenciones (del período, aplicadas, saldos), L.R.T., S.C.V.O. y los "Montos que se ingresan" (301, 302, 351, 352, 360, 312, 028, 270, 935). PyPDF2 devuelve el texto con espacios cortando palabras y números ("S .S.", "9.834 .415,68"), así que se busca sobre el texto **sin espacios ni acentos**.
+- **Nómina** (`Nomina_<CUIT>_<AAAAMM>_<SEC>.pdf`) → `parsear_nomina_pdf()`: lee la columna **Suma Totales** (última columna, alineada 1 a 1 con las etiquetas de la primera página) con el desglose: aporte previsional, PAMI (Ley 19.032), ANSSAL, OS; contribución previsional + tarea diferencial, PAMI, ANSSAL, OS, asignaciones familiares y F.N.E.
+
+Controles en pantalla: a1/b1 del 931 contra los totales de la nómina, período y CUIT (✓/✗).
+
+ARCA no informa el **sueldo bruto**, los **aportes sindicales** (UOCRA S.Vida, UECARA, UOCRA Aport.Sol, cuota sindical, IERIC), las **contribuciones sindicales/IERIC** ni los **intereses del VEP**: se cargan a mano (card 03), junto con el nombre de la cuenta del banco (por defecto "Bco Credicoop") y la fecha de pago opcional.
+
+El Excel replica la hoja mensual de la planilla del estudio ("Asiento Sueldos AAAA.xls"): Salario familiar, Aportes (Libro / 931 / Diferencia) y Contribuciones, TOTAL 931 (= contribuciones + aportes + salario familiar), Devengamiento de sueldos (Sueldos a pagar = Sueldos − aportes − sindicatos), Devengamiento de cargas sociales (351 = b1 total, 352, 312, 28 + contribuciones manuales), Intereses, **Pago DDJJ SUSS** (301/302 a pagar, 351/352 subtotales, 312, 28, Saldo a favor SUSS = retenciones del período − aplicadas / a Retenc. SUSS / a Banco = montos que se ingresan / a Int. a pagar) y **Detracción** (351 a Cargas sociales). Totales y controles con fórmulas; celdas cargadas a mano en amarillo. Probado con JAMAN 12/2025: cierra contra la planilla del estudio salvo 1-2 centavos de redondeo del libro (la herramienta toma siempre el 931).
+
+Por ahora es **mensual** (un F.931 + su nómina → una hoja); el anual queda pendiente.
 
 #### 2. Archivo .zip PORTAL IVA
 

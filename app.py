@@ -26,6 +26,7 @@ def _patched_sheet_init(self, *args, **kwargs):
 _xlrd_sheet.Sheet.__init__ = _patched_sheet_init
 
 from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc, parsear_retenciones_arba_txt, transformar_retenciones_arba_a_csv, parsear_linea_retencion_arba
+import asiento_sueldos
 from base_proveedores import RepoGitHub, GitHubError, cargar_local, guardar_local, normalizar_cuits
 from datetime import datetime, timedelta
 
@@ -203,6 +204,99 @@ def render_base_proveedores():
                        + (diagnostico_secrets_github() or "revisá la sección [github].")
                        + " Mientras tanto, los CUIT que se agreguen se pierden cuando la app se reinicia.")
     return base_prov
+
+
+@st.cache_data(show_spinner=False)
+def _leer_pdfs_sueldos(pdf931: bytes, pdf_nomina: bytes):
+    return asiento_sueldos.parsear_f931_pdf(pdf931), asiento_sueldos.parsear_nomina_pdf(pdf_nomina)
+
+
+def _parse_fecha_ddmmaaaa(txt):
+    txt = (txt or '').strip()
+    if not txt:
+        return None
+    try:
+        return datetime.strptime(txt, '%d/%m/%Y')
+    except ValueError:
+        return False
+
+
+def render_asiento_sueldos(up931, up_nomina):
+    """Herramienta 1, modo "Asiento de Sueldos (mensual)": F.931 + Nómina de ARCA
+    (PDF de Declaración en línea) → hoja del asiento mensual de sueldos."""
+    if up931 is None or up_nomina is None:
+        st.info("Subí los dos PDF de ARCA (F.931 y Nómina) para continuar.")
+        return
+    try:
+        f931, nomina = _leer_pdfs_sueldos(up931.getvalue(), up_nomina.getvalue())
+    except Exception as e:
+        st.error(f"No se pudieron leer los PDF: {e}")
+        return
+
+    st.markdown('<div class="card"><div class="card-label">02 · Datos leídos de ARCA</div>', unsafe_allow_html=True)
+    st.markdown(f"**{f931['razon_social']}** · CUIT {f931['cuit']} · Período "
+                f"**{f931['mes']:02d}/{f931['anio']}** · {f931['empleados']} empleados")
+    filas = []
+    hay_dif = False
+    for desc, v931, vnom in asiento_sueldos.controles(f931, nomina):
+        if isinstance(v931, float):
+            ok = abs(v931 - vnom) < 0.02
+            a, b = (f"{x:,.2f}".replace(',', '_').replace('.', ',').replace('_', '.') for x in (v931, vnom))
+        else:
+            ok = v931 == vnom
+            a, b = str(v931), str(vnom)
+        hay_dif |= not ok
+        filas.append({"Control": desc, "F.931": a, "Nómina": b, "": "✓" if ok else "✗"})
+    st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True)
+    if hay_dif:
+        st.warning("El F.931 y la Nómina no coinciden: revisá que sean de la misma empresa, período y secuencia.")
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="card"><div class="card-label">03 · Datos del libro de sueldos y del VEP (a mano)</div>', unsafe_allow_html=True)
+    st.caption("ARCA no informa estos importes: salen del libro de sueldos / recibos y del VEP. "
+               "Lo que dejes en 0 queda en 0 en la planilla (celdas en amarillo).")
+    k = f"{f931['cuit']}_{f931['anio']}{f931['mes']:02d}"
+    manual = {}
+
+    def num(label, clave):
+        manual[clave] = st.number_input(label, value=0.0, step=0.01, format="%.2f", key=f"sue_{clave}_{k}")
+
+    num("Sueldos (hab c/ret + hab s/ret − hijo − asig. esc.)", 'sueldos')
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Aportes sindicales (retenidos al empleado)**")
+        for clave, etq in asiento_sueldos.SINDICATOS_APORTES:
+            num(etq, clave)
+    with c2:
+        st.markdown("**Contribuciones fuera del 931**")
+        for clave, etq in asiento_sueldos.SINDICATOS_CONTRIB:
+            num(etq, clave)
+        st.markdown("**Intereses por pago tardío (VEP)**")
+        for clave, cod, etq in asiento_sueldos.INTERESES:
+            num(f"{cod} · {etq}", clave)
+    c3, c4 = st.columns(2)
+    with c3:
+        manual['banco'] = st.text_input("Cuenta del banco del pago", value="Bco Credicoop", key=f"sue_banco_{k}")
+    with c4:
+        fecha_txt = st.text_input("Fecha de pago (dd/mm/aaaa, opcional)", key=f"sue_fecha_{k}")
+    fecha = _parse_fecha_ddmmaaaa(fecha_txt)
+    if fecha is False:
+        st.error("La fecha de pago no tiene el formato dd/mm/aaaa.")
+        fecha = None
+    manual['fecha_pago'] = fecha
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="card"><div class="card-label">04 · Generar</div>', unsafe_allow_html=True)
+    out = io.BytesIO()
+    asiento_sueldos.crear_excel_asiento_sueldos(f931, nomina, manual, out)
+    nombre = re.sub(r'[^\w.-]+', '_', f931['razon_social'] or f931['cuit']).strip('_')
+    st.download_button(
+        "⬇  Descargar Asiento de Sueldos (Excel)",
+        data=out.getvalue(),
+        file_name=f"Asiento_Sueldos_{nombre}_{f931['anio']}{f931['mes']:02d}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    st.markdown('</div>', unsafe_allow_html=True)
 
 
 def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe, base_prov):
@@ -1319,13 +1413,8 @@ def parsear_pdf_santander(texto: str) -> dict:
 
 if herramienta == TOOL_MOVIMIENTOS:
         # ─── Card 01: Archivo ──────────────────────────────────────────────────────────
-        st.markdown('<div class="card"><div class="card-label">01 · Archivo fuente</div>', unsafe_allow_html=True)
-        uploaded_file = st.file_uploader(
-            "Arrastrá tu archivo o hacé click para seleccionarlo",
-            type=["txt", "prn"],
-            label_visibility="visible"
-        )
-        st.markdown('</div>', unsafe_allow_html=True)
+        # Se llena después del radio: en "Asiento de Sueldos" se suben los PDF de ARCA.
+        card_archivo = st.container()
 
 
         # ─── Card 02: Opciones ─────────────────────────────────────────────────────────
@@ -1336,10 +1425,11 @@ if herramienta == TOOL_MOVIMIENTOS:
         OPT_ARCA_ANUAL = "Cruce de comprobantes con ARCA (Anual)"
         OPT_ASIENTO = "Asiento Contable"
         OPT_ASIENTO_ANUAL = "Asiento Contable Anualizado (1 hoja x mes)"
+        OPT_SUELDOS = "Asiento de Sueldos (mensual)"
 
         modo_export = st.radio(
             "Seleccioná el modo de exportación:",
-            options=[OPT_SOLO, OPT_RESUMENES, OPT_ARCA, OPT_ARCA_ANUAL, OPT_ASIENTO, OPT_ASIENTO_ANUAL],
+            options=[OPT_SOLO, OPT_RESUMENES, OPT_ARCA, OPT_ARCA_ANUAL, OPT_ASIENTO, OPT_ASIENTO_ANUAL, OPT_SUELDOS],
             index=0,
             help="Solo se puede elegir una opción a la vez."
         )
@@ -1356,7 +1446,31 @@ if herramienta == TOOL_MOVIMIENTOS:
         con_asiento      = modo_export == OPT_ASIENTO
         asiento_anual    = modo_export == OPT_ASIENTO_ANUAL
         es_cruce         = cruce_arca or cruce_arca_anual
+        asiento_sueldos_modo = modo_export == OPT_SUELDOS
         st.markdown('</div>', unsafe_allow_html=True)
+
+        uploaded_file = None
+        with card_archivo:
+            if asiento_sueldos_modo:
+                st.markdown('<div class="card"><div class="card-label">01 · PDF de ARCA · Declaración en línea</div>', unsafe_allow_html=True)
+                up_f931 = st.file_uploader(
+                    "Formulario F.931 (PDF: Declaración en línea → Consultar → Formulario)",
+                    type=["pdf"], key="sueldos_f931")
+                up_nomina = st.file_uploader(
+                    "Nómina del F.931 (PDF: Nomina_CUIT_AAAAMM_SEC.pdf, con la columna Suma Totales)",
+                    type=["pdf"], key="sueldos_nomina")
+                st.markdown('</div>', unsafe_allow_html=True)
+            else:
+                st.markdown('<div class="card"><div class="card-label">01 · Archivo fuente</div>', unsafe_allow_html=True)
+                uploaded_file = st.file_uploader(
+                    "Arrastrá tu archivo o hacé click para seleccionarlo",
+                    type=["txt", "prn"],
+                    label_visibility="visible"
+                )
+                st.markdown('</div>', unsafe_allow_html=True)
+
+        if asiento_sueldos_modo:
+            render_asiento_sueldos(up_f931, up_nomina)
 
         # ─── Card 02b: Archivo ARCA (condicional) ──────────────────────────────────────
         df_arca = None
