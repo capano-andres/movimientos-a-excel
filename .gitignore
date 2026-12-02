@@ -31,3 +31,6 @@ __pycache__/
 *.crt
 *.pem
 *.csr
+# Base de proveedores Addisyc: sólo CUIT, sí se versiona (la app la actualiza por la API de GitHub)
+!data/proveedores_cuits.txt
+data/proveedores_cuits.tmp

@@ -1352,7 +1352,24 @@ Importa a Mendez/Addisyc las retenciones de IIBB que ARBA informa al contribuyen
 | **CR** — retenciones (`{CUIT}CR{MMAAAA}{fecha}.txt`) | 90 | `01902` (5) · CUIT agente con guiones (13) · Fecha DD/MM/AAAA (10) · Sucursal (5) · Nro constancia (20) · Tipo cbte (1) · Letra (1) · Nro cbte original (20) · Importe con coma (15) |
 | **CT** — retenciones SIRTAC (`{CUIT}CT{MMAAAA}{fecha}.txt`) | 79 | `902` (3) · CUIT agente (13) · Fecha (10) · Sucursal (4) · Nro constancia (16) · Tipo cbte (1) · Letra (1) · Nro cbte original (20) · Importe (11) |
 
-**Razones sociales (card 03):** los TXT de ARBA no traen el nombre del agente. El botón **Leer TXT y buscar razones sociales en ARCA** parsea los TXT y consulta cada CUIT en el padrón de ARCA (`buscar_razones_sociales_arca()` → `obtener_razon_social_arca()`, el mismo web service que la herramienta 13, cacheado). Muestra un `st.data_editor` con una fila por CUIT (CUIT, **Razón social** editable, Origen `ARCA` / `⚠ Completar`, Tipo ARBA/SIRTAC, cantidad de retenciones, total). Las que ARCA no devuelve (CUIT inexistente, sin certificado o falla de conexión) se completan a mano. El botón **Generar .zip** (card 04) queda deshabilitado mientras falte alguna razón social; si se edita la tabla después de generar, el .zip anterior se descarta. Subir otros TXT reinicia la tabla.
+**Base de proveedores de Addisyc** (expander arriba de la opción ARBA; módulo [base_proveedores.py](base_proveedores.py)): una sola lista para todas las empresas, como la tabla de proveedores de Addisyc, con **sólo CUIT** (sin nombres, decisión del 02/12/2026 porque el repo es público) en [data/proveedores_cuits.txt](data/proveedores_cuits.txt), uno por línea, ordenados. El `.gitignore` ignora `*.txt` pero tiene la excepción `!data/proveedores_cuits.txt`.
+
+- **Carga inicial / actualización:** subiendo el PDF **"LISTADO DE PROVEEDORES"** del Sistema de IVA de Mendez. `parsear_listado_proveedores_pdf()` (en el extractor) lo lee sin librerías: descomprime los streams, toma los textos `Tm [...] TJ` (glifo = ASCII − 29; Ñ, acentos, °/º mapeados a mano en `_GLIFOS_PDF_MENDEZ`) y cada renglón de ancho fijo con `_RENGLON_PROVEEDOR_RE` (código, razón social, condición de IVA, CUIT). Listado del 02/12/2026: 14.624 renglones, 13.845 CUIT válidos, ~5 s. Sólo se agregan CUIT, nunca se borran.
+- **Guardado en GitHub:** con `st.secrets["github"]` configurado, `RepoGitHub` lee el archivo por la API de contenidos (cacheado 10 min) y cada alta es un **commit directo** (`Proveedores Addisyc: +N CUIT (motivo)`): relee el archivo, hace la unión y lo sube con el `sha`; si otro cambio lo modificó en el medio (409) reintenta hasta 3 veces. Así la base sobrevive a los reinicios de Streamlit Cloud. Con token **no** se escribe el archivo del disco: un cambio local en un archivo versionado podría trabar el `git pull` con el que Streamlit Cloud se actualiza. Si GitHub no responde se usa el archivo del último deploy y se avisa.
+- **Sin token:** se lee y escribe el archivo local; lo agregado se pierde al reiniciar (el expander lo advierte).
+- **Localmente**, con token, los commits de la app llegan a la copia local recién al hacer `git pull`.
+
+Secrets (Streamlit Cloud → Settings → Secrets; en local `.streamlit/secrets.toml`):
+
+```toml
+[github]
+token = "github_pat_..."   # fine-grained token: sólo este repo, permiso Contents: Read and write
+repo = "capano-andres/movimientos-a-excel"
+branch = "main"            # opcional
+path = "data/proveedores_cuits.txt"   # opcional
+```
+
+**Razones sociales y altas (card 03):** el botón **Leer TXT y buscar razones sociales** parsea los TXT y busca cada CUIT en el padrón de ARCA (`buscar_razones_sociales_arca()`, mismo web service que la herramienta 13, cacheado). Arma un `st.data_editor` con una fila por CUIT: **En Addisyc** (`✓ Cargado` / `⚠ Nuevo`, contra la base), **Razón social** (editable), Origen (`ARCA` / `⚠ Completar`), Tipo ARBA/SIRTAC, cantidad y total. Los **nuevos van primero** y se listan aparte como "proveedores para dar de alta en Addisyc" (la condición frente al IVA la toma Addisyc del proveedor cargado). **Generar .zip** (card 04) queda deshabilitado mientras falte alguna razón social; al generar, los CUIT nuevos se **agregan solos a la base** (`agregar_a_base()`), dando por hecho que ya se dieron de alta en Addisyc. Editar la tabla después de generar descarta el .zip; subir otros TXT reinicia la tabla.
 
 Genera **un .zip por tipo** (Retenciones ARBA y Retenciones SIRTAC), porque Mendez importa un concepto por archivo. Mismo CSV de 32 columnas y mismo naming que IVA/Ganancias (`generar_zip_retenciones_arca`); el .zip de SIRTAC lleva la hora +1 minuto para que no se llame igual que el de ARBA. Mapeo (`transformar_retenciones_arba_a_csv()`):
 

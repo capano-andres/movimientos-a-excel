@@ -24,7 +24,8 @@ def _patched_sheet_init(self, *args, **kwargs):
     self.utter_max_rows = 1048576
 _xlrd_sheet.Sheet.__init__ = _patched_sheet_init
 
-from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc, parsear_retenciones_arba_txt, transformar_retenciones_arba_a_csv, parsear_linea_retencion_arba
+from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc, parsear_retenciones_arba_txt, transformar_retenciones_arba_a_csv, parsear_linea_retencion_arba, parsear_listado_proveedores_pdf
+from base_proveedores import RepoGitHub, GitHubError, cargar_local, guardar_local, normalizar_cuits
 from datetime import datetime, timedelta
 
 def arca_credenciales():
@@ -84,6 +85,56 @@ def buscar_razones_sociales_arca(cuits):
     return razones, None
 
 
+def repo_github_proveedores():
+    """RepoGitHub con el token de st.secrets["github"], o None si no está configurado."""
+    try:
+        cfg = st.secrets["github"]
+        return RepoGitHub(str(cfg["token"]), str(cfg["repo"]),
+                          str(cfg.get("branch", "main")), str(cfg.get("path", "data/proveedores_cuits.txt")))
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cuits_en_github():
+    return repo_github_proveedores().leer()[0]
+
+
+def cargar_base_cuits():
+    """(set de CUIT ya dados de alta en Addisyc, aviso o None). Con token de GitHub
+    se lee el archivo del repo (lo último guardado); si GitHub falla, el del deploy."""
+    if repo_github_proveedores():
+        try:
+            return _cuits_en_github(), None
+        except GitHubError as e:
+            return cargar_local(), f"No se pudo leer la base en GitHub ({e}); se usa la del último deploy."
+    return cargar_local(), None
+
+
+def agregar_a_base(cuits, motivo):
+    """Suma CUIT a la base. Con token: commit directo en GitHub (no se toca el archivo
+    del deploy, para no trabar las actualizaciones de Streamlit Cloud). Sin token: sólo
+    en el disco, y se pierde al reiniciar. Devuelve (agregados, error, en_github)."""
+    cuits = normalizar_cuits(cuits)
+    repo = repo_github_proveedores()
+    if repo:
+        try:
+            n, _ = repo.agregar(cuits, motivo)
+            _cuits_en_github.clear()
+            return n, None, True
+        except GitHubError as e:
+            return 0, str(e), True
+    local = cargar_local()
+    nuevos = cuits - local
+    if nuevos:
+        guardar_local(local | nuevos)
+    return len(nuevos), None, False
+
+
+def _fmt_miles(n):
+    return f"{n:,}".replace(',', '.')
+
+
 RET_ARBA = "ARBA (IIBB Bs.As.)"
 COL_ARBA_IIBB = "Percepciones de Ingresos Brutos"
 COL_ARBA_NAC = "Otros Imp. Nac. (como IVA/Ganancias)"
@@ -92,6 +143,43 @@ COL_ARBA_NAC = "Otros Imp. Nac. (como IVA/Ganancias)"
 def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
     """Herramienta 12, opción ARBA: TXT de retenciones de ARBA (CR) y de retenciones
     SIRTAC (CT) → un .zip Portal IVA por cada tipo, para importar en Mendez/Addisyc."""
+    base_prov, aviso_base = cargar_base_cuits()
+    en_github = repo_github_proveedores() is not None
+
+    with st.expander(
+        "Base de proveedores de Addisyc · "
+        + (f"{_fmt_miles(len(base_prov))} CUITs" if base_prov else "vacía")
+        + (" · GitHub" if en_github else " · sin GitHub"),
+        expanded=not base_prov or not en_github,
+    ):
+        st.caption(
+            "CUIT de los proveedores ya dados de alta en Addisyc (una sola lista para todas las "
+            "empresas, sólo CUIT, sin nombres). Los CUIT nuevos se agregan solos al generar el .zip."
+        )
+        if aviso_base:
+            st.warning(aviso_base)
+        if en_github:
+            st.success("Se guarda directo en GitHub: no se pierde cuando la app se reinicia.")
+        else:
+            st.warning("Falta el token de GitHub en los Secrets ([github] con token y repo): "
+                       "los CUIT que se agreguen se pierden cuando la app se reinicia.")
+        listado_pdf = st.file_uploader("Actualizar con el Listado de Proveedores de Mendez (.pdf)",
+                                       type=["pdf"], key="prov_listado_pdf")
+        if listado_pdf is not None and st.button("Cargar listado en la base", key="prov_listado_btn"):
+            try:
+                with st.spinner("Leyendo el listado de proveedores..."):
+                    cuits_listado = parsear_listado_proveedores_pdf(listado_pdf.getvalue()).keys()
+                    n, error, _ = agregar_a_base(cuits_listado, "Listado de Proveedores de Mendez")
+                if error:
+                    st.error(f"No se pudo guardar en GitHub: {error}")
+                else:
+                    st.success(f"Listado leído: {_fmt_miles(len(cuits_listado))} CUITs, "
+                               f"{_fmt_miles(n)} nuevos agregados a la base.")
+                    st.session_state.pop('ret_arba_tabla', None)
+                    st.session_state.pop('ret_arba_editor', None)
+            except Exception as e:
+                st.error(f"No se pudo leer el listado: {e}")
+
     st.markdown('<div class="card"><div class="card-label">02 · TXT de ARBA (retenciones y/o SIRTAC)</div>', unsafe_allow_html=True)
     st.caption(
         "Subí los TXT descargados de ARBA: el de **retenciones** (…CR….txt) y/o el de "
@@ -104,7 +192,6 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
         label_visibility="collapsed",
         key="ret_arba_txt",
     )
-    st.markdown('</div>', unsafe_allow_html=True)
 
     # Si cambian los archivos, descartar lo calculado con los anteriores.
     firma = tuple(sorted((f.name, f.size) for f in archivos or []))
@@ -112,6 +199,7 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
         for k in ('ret_arba_registros', 'ret_arba_tabla', 'ret_arba_resultados', 'ret_arba_editor'):
             st.session_state.pop(k, None)
         st.session_state['ret_arba_firma'] = firma
+    st.markdown('</div>', unsafe_allow_html=True)
 
     if not archivos:
         st.markdown("""
@@ -126,9 +214,11 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
     st.markdown('<div class="card"><div class="card-label">03 · Razones sociales de los agentes</div>', unsafe_allow_html=True)
     st.caption(
         "Los TXT de ARBA no traen la razón social. Se buscan en el padrón de ARCA "
-        "(igual que en Consulta de CUIT) y las que falten se completan a mano en la tabla."
+        "(igual que en Consulta de CUIT) y las que falten se completan a mano en la tabla. "
+        "Los marcados **⚠ Nuevo** no están en la base de proveedores de Addisyc: "
+        "dalos de alta en Addisyc antes de importar."
     )
-    if st.button("⬡  Leer TXT y buscar razones sociales en ARCA", key="ret_arba_buscar"):
+    if st.button("⬡  Leer TXT y buscar razones sociales", key="ret_arba_buscar"):
         try:
             registros = []
             for f in archivos:
@@ -148,14 +238,20 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
                 d['n'] += 1
                 d['total'] += r['monto']
                 d['tipos'].add('SIRTAC' if r['sirtac'] else 'ARBA')
-            st.session_state['ret_arba_tabla'] = pd.DataFrame([{
-                'CUIT': d['cuit'],
-                'Razón social': razones.get(ck, ''),
-                'Origen': 'ARCA' if ck in razones else '⚠ Completar',
-                'Tipo': ' + '.join(sorted(d['tipos'])),
-                'Retenciones': d['n'],
-                'Total': round(d['total'], 2),
-            } for ck, d in sorted(por_cuit.items())])
+            filas = []
+            for ck, d in por_cuit.items():
+                filas.append({
+                    'CUIT': d['cuit'],
+                    'En Addisyc': '✓ Cargado' if ck in base_prov else '⚠ Nuevo',
+                    'Razón social': razones.get(ck, ''),
+                    'Origen': 'ARCA' if ck in razones else '⚠ Completar',
+                    'Tipo': ' + '.join(sorted(d['tipos'])),
+                    'Retenciones': d['n'],
+                    'Total': round(d['total'], 2),
+                })
+            # Los nuevos primero: son los que hay que dar de alta en Addisyc.
+            filas.sort(key=lambda f: (f['En Addisyc'] != '⚠ Nuevo', f['CUIT']))
+            st.session_state['ret_arba_tabla'] = pd.DataFrame(filas)
             st.session_state['ret_arba_registros'] = registros
             for k in ('ret_arba_resultados', 'ret_arba_editor'):
                 st.session_state.pop(k, None)
@@ -175,7 +271,7 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
         key="ret_arba_editor",
         hide_index=True,
         use_container_width=True,
-        disabled=['CUIT', 'Origen', 'Tipo', 'Retenciones', 'Total'],
+        disabled=['CUIT', 'En Addisyc', 'Origen', 'Tipo', 'Retenciones', 'Total'],
         column_config={
             'Razón social': st.column_config.TextColumn('Razón social', help="Editable", max_chars=200),
             'Total': st.column_config.NumberColumn('Total', format="%.2f"),
@@ -186,6 +282,13 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
         for c, rz in zip(editada['CUIT'], editada['Razón social'])
     }
     faltan = [c for c, rz in zip(editada['CUIT'], editada['Razón social']) if not str(rz or '').strip()]
+    nuevos = [f"{c} · {rz}" for c, rz, en in zip(editada['CUIT'], editada['Razón social'], editada['En Addisyc'])
+              if en == '⚠ Nuevo']
+    if nuevos:
+        st.info(f"**{len(nuevos)} proveedores para dar de alta en Addisyc** (se suman a la base al generar el .zip):\n\n"
+                + "\n".join(f"- {n}" for n in nuevos))
+    else:
+        st.success("✓ Todos los CUIT ya están cargados en Addisyc")
     if faltan:
         st.warning(f"Faltan {len(faltan)} razones sociales: " + ", ".join(faltan))
     else:
@@ -224,6 +327,17 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
                     'razones': dict(razones),
                 })
             st.session_state['ret_arba_resultados'] = resultados
+
+            # Los CUIT nuevos se dan por cargados en Addisyc: se suman a la base.
+            try:
+                n_alta, error_base, en_gh = agregar_a_base(razones.keys(), "retenciones ARBA")
+                if error_base:
+                    st.warning(f"No se pudieron guardar los CUIT nuevos en GitHub: {error_base}")
+                elif n_alta:
+                    st.success(f"✓ {n_alta} proveedores nuevos agregados a la base de Addisyc"
+                               + (" (guardado en GitHub)" if en_gh else ""))
+            except Exception as e:
+                st.warning(f"No se pudo actualizar la base de proveedores: {e}")
 
             st.success("✓ .zip generado correctamente")
             chips = ''.join(
