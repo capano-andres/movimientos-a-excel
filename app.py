@@ -208,7 +208,17 @@ def render_base_proveedores():
 
 @st.cache_data(show_spinner=False)
 def _leer_pdfs_sueldos(pdf931: bytes, pdf_nomina: bytes):
-    return asiento_sueldos.parsear_f931_pdf(pdf931), asiento_sueldos.parsear_nomina_pdf(pdf_nomina)
+    f931 = asiento_sueldos.parsear_f931_pdf(pdf931)
+    nomina = asiento_sueldos.parsear_nomina_pdf(pdf_nomina)
+    # La razón social de la nómina sale limpia; la del F.931 a veces viene cortada
+    # por PyPDF2 ("TRANSPOR TES ANAN S.A.").
+    if nomina['meta'].get('razon_social'):
+        f931['razon_social'] = nomina['meta']['razon_social']
+    return f931, nomina
+
+
+def _fmt_pesos(x):
+    return f"{x:,.2f}".replace(',', '_').replace('.', ',').replace('_', '.')
 
 
 def _parse_fecha_ddmmaaaa(txt):
@@ -241,7 +251,7 @@ def render_asiento_sueldos(up931, up_nomina):
     for desc, v931, vnom in asiento_sueldos.controles(f931, nomina):
         if isinstance(v931, float):
             ok = abs(v931 - vnom) < 0.02
-            a, b = (f"{x:,.2f}".replace(',', '_').replace('.', ',').replace('_', '.') for x in (v931, vnom))
+            a, b = _fmt_pesos(v931), _fmt_pesos(vnom)
         else:
             ok = v931 == vnom
             a, b = str(v931), str(vnom)
@@ -262,22 +272,48 @@ def render_asiento_sueldos(up931, up_nomina):
         manual[clave] = st.number_input(label, value=0.0, step=0.01, format="%.2f", key=f"sue_{clave}_{k}")
 
     num("Sueldos (hab c/ret + hab s/ret − hijo − asig. esc.)", 'sueldos')
+    modelo = st.selectbox("Modelo de planilla (renglones de sindicatos según el rubro)",
+                          list(asiento_sueldos.MODELOS), key=f"sue_modelo_{k}")
+    preset = asiento_sueldos.MODELOS[modelo]
+    cfg_num = st.column_config.NumberColumn("Importe", format="%.2f", step=0.01)
+    cfg_txt = st.column_config.TextColumn("Concepto", required=True)
+
+    def tabla(titulo, conceptos, clave):
+        st.markdown(f"**{titulo}**")
+        df = st.data_editor(
+            pd.DataFrame({"Concepto": conceptos, "Importe": [0.0] * len(conceptos)}),
+            column_config={"Concepto": cfg_txt, "Importe": cfg_num},
+            num_rows="dynamic", hide_index=True, use_container_width=True,
+            key=f"sue_{clave}_{modelo}_{k}")
+        return [(str(c).strip(), float(v or 0)) for c, v in zip(df["Concepto"], df["Importe"])
+                if str(c).strip() and str(c) != 'None']
+
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("**Aportes sindicales (retenidos al empleado)**")
-        for clave, etq in asiento_sueldos.SINDICATOS_APORTES:
-            num(etq, clave)
+        manual['descuentos'] = tabla("Otros descuentos al empleado (sindicato, seguro, embargos…)",
+                                     preset['descuentos'], 'descuentos')
     with c2:
-        st.markdown("**Contribuciones fuera del 931**")
-        for clave, etq in asiento_sueldos.SINDICATOS_CONTRIB:
-            num(etq, clave)
+        manual['contribuciones'] = tabla("Contribuciones fuera del 931", preset['contribuciones'], 'contrib')
+    st.caption("Podés renombrar, agregar o borrar renglones; se respetan en la planilla.")
+
+    c1, c2 = st.columns(2)
+    with c1:
         st.markdown("**Intereses por pago tardío (VEP)**")
         for clave, cod, etq in asiento_sueldos.INTERESES:
             num(f"{cod} · {etq}", clave)
-    c3, c4 = st.columns(2)
-    with c3:
-        manual['banco'] = st.text_input("Cuenta del banco del pago", value="Bco Credicoop", key=f"sue_banco_{k}")
-    with c4:
+    with c2:
+        st.markdown("**Pago del VEP: cuentas de banco**")
+        total_ing = f931['total_ingresa']
+        df_b = st.data_editor(
+            pd.DataFrame({"Cuenta": ["Bco Credicoop"], "Importe": [total_ing]}),
+            column_config={"Cuenta": st.column_config.TextColumn("Cuenta", required=True), "Importe": cfg_num},
+            num_rows="dynamic", hide_index=True, use_container_width=True, key=f"sue_bancos_{k}")
+        manual['bancos'] = [(str(c).strip(), float(v or 0)) for c, v in zip(df_b["Cuenta"], df_b["Importe"])
+                            if str(c).strip() and str(c) != 'None']
+        pagado = round(sum(v for _, v in manual['bancos']), 2)
+        st.caption(f"Montos que se ingresan según el 931: **{_fmt_pesos(total_ing)}**. "
+                   + (f"Lo que no se pagó ({_fmt_pesos(total_ing - pagado)}) queda en «a SUSS a Pagar»."
+                      if abs(total_ing - pagado) >= 0.01 else "Pagado completo."))
         fecha_txt = st.text_input("Fecha de pago (dd/mm/aaaa, opcional)", key=f"sue_fecha_{k}")
     fecha = _parse_fecha_ddmmaaaa(fecha_txt)
     if fecha is False:

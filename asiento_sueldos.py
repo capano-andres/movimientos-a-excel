@@ -53,6 +53,8 @@ _F931_CAMPOS = [
     ('aportes_os_pagar',    r'a3-AportesO\.S\.apagar'),
     ('asig_fam_pagadas',    r'b-Asignacionesfamiliarespagadas'),
     ('detraccion',          r'b3-Detraccionart\.23Ley27\.541'),
+    ('asig_compensadas',    r'b2-Asignacionescompensadas'),
+    ('excedentes_os',       r'b2-Excedentesdecontribucionesafavor'),
     ('subtotal_contrib_ss', r'SubtotalcontribucionesS\.S\.'),
     ('subtotal_contrib_os', r'SubtotalcontribucionesO\.S\.'),
     ('contrib_ss_pagar',    r'ContribucionesS\.S\.apagar'),
@@ -164,20 +166,27 @@ def _n(tot: dict, *claves) -> float:
 
 # ─── Datos manuales ─────────────────────────────────────────────────────────────
 
-# (clave, etiqueta en la planilla) — aportes que retiene el empleador (del libro de sueldos)
-SINDICATOS_APORTES = [
-    ('ap_uocra_svida',  'Sind. UOCRA (S.Vida)'),
-    ('ap_uecara',       'Sind. UECARA'),
-    ('ap_uocra_sol',    'Sind. UOCRA (Aport.Sol)'),
-    ('ap_cuota_uocra',  'Cuota Sindical UOCRA'),
-    ('ap_ieric',        'I.E.R.I.C'),
-]
-# Contribuciones patronales que no están en el 931
-SINDICATOS_CONTRIB = [
-    ('co_uecara',       'Sind. UECARA'),
-    ('co_uocra_svida',  'Sind. UOCRA (S.Vida)'),
-    ('co_ieric',        'I.E.R.I.C'),
-]
+# Renglones que ARCA no informa y cambian según el rubro / convenio de cada cliente.
+# 'descuentos': lo que se le retiene al empleado además de los aportes del 931
+# (sindicato, seguro, embargos…); 'contribuciones': lo que paga la empresa fuera del 931.
+MODELOS = {
+    "Construcción (UOCRA / UECARA / IERIC)": {
+        'descuentos': ['Sind. UOCRA (S.Vida)', 'Sind. UECARA', 'Sind. UOCRA (Aport.Sol)',
+                       'Cuota Sindical UOCRA', 'I.E.R.I.C'],
+        'contribuciones': ['Sind. UECARA', 'Sind. UOCRA (S.Vida)', 'I.E.R.I.C'],
+    },
+    "Transporte (Sindicato / Seguro / Ret. Judicial)": {
+        'descuentos': ['Sindicato', 'Seguro', 'Ret Judicial'],
+        'contribuciones': ['Sindicato', 'Contrib. Extr. Obra Social', 'Federacion'],
+    },
+    "Otro (cargar los renglones a mano)": {
+        'descuentos': [],
+        'contribuciones': [],
+    },
+}
+# Renglones fijos de la columna de contribuciones de la planilla (régimen de la
+# construcción; en otros rubros quedan vacíos, como en las planillas del estudio).
+CONTRIB_FIJAS = [(407, 'Fondo de Desempleo'), (406, 'R.N.I.C.'), (412, 'Fodeco')]
 INTERESES = [
     ('int_301', 301, 'Aporte Seg. Social'),
     ('int_302', 302, 'Aporte Obra Social'),
@@ -225,143 +234,230 @@ def controles(f931: dict, nomina: dict) -> list:
 
 
 # ─── Excel ──────────────────────────────────────────────────────────────────────
+#
+# El diseño (fuentes, colores, bordes, formatos) es el de la planilla del estudio:
+# cada celda que se escribe toma el formato de la celda equivalente de la hoja de
+# ejemplo (plantilla_asiento_sueldos.py, coordenadas de esa hoja). Las filas se
+# arman dinámicamente porque la cantidad de renglones de sindicatos / bancos cambia
+# según el cliente.
 
-def _aplicar_plantilla(ws) -> None:
-    """Formato de la hoja de ejemplo del estudio (plantilla_asiento_sueldos.py)."""
-    p = PLANTILLA
-    for ref, d in p['celdas'].items():
-        c = ws[ref]
-        c.font = Font(name='Arial', **d.get('font', {}))
-        if 'fill' in d:
-            c.fill = PatternFill('solid', fgColor=d['fill'])
-        if 'border' in d:
-            c.border = Border(**{lado: Side(style=est) for lado, est in d['border'].items()})
-        if 'fmt' in d:
-            c.number_format = d['fmt']
-        if 'align' in d:
-            c.alignment = Alignment(horizontal=d['align'])
-        if 'texto' in d:
-            c.value = d['texto']
-    for rango in p['merges']:
-        ws.merge_cells(rango)
-    for col, ancho in p['anchos'].items():
-        ws.column_dimensions[col].width = ancho
-    for fila, alto in p['altos'].items():
-        ws.row_dimensions[fila].height = alto
+def _copiar_estilo(c, ref_plantilla: str) -> None:
+    d = PLANTILLA['celdas'].get(ref_plantilla)
+    if not d:
+        return
+    c.font = Font(name='Arial', **d.get('font', {}))
+    if 'fill' in d:
+        c.fill = PatternFill('solid', fgColor=d['fill'])
+    if 'border' in d:
+        c.border = Border(**{lado: Side(style=est) for lado, est in d['border'].items()})
+    if 'fmt' in d:
+        c.number_format = d['fmt']
+    if 'align' in d:
+        c.alignment = Alignment(horizontal=d['align'])
+
+
+def _texto_plantilla(ref: str):
+    return PLANTILLA['celdas'].get(ref, {}).get('texto')
 
 
 def crear_excel_asiento_sueldos(f931: dict, nomina: dict, manual: dict, output) -> None:
-    """Arma la hoja mensual con el mismo diseño (posiciones, fuentes, colores y
-    bordes) que la planilla del estudio.
+    """Arma la hoja mensual con el diseño de la planilla del estudio.
 
-    manual: sueldos (bruto), claves de SINDICATOS_APORTES / SINDICATOS_CONTRIB /
-    INTERESES (importes), 'banco' (nombre de la cuenta) y 'fecha_pago' (datetime o None).
+    manual:
+      sueldos            sueldo bruto del libro
+      descuentos         [(concepto, importe)] retenidos al empleado (sindicato, seguro, embargos…)
+      contribuciones     [(concepto, importe)] contribuciones fuera del 931
+      int_301 … int_352  intereses por pago tardío (VEP)
+      bancos             [(cuenta, importe)] de dónde salió el pago; lo que falte hasta
+                         los montos que se ingresan queda en "a SUSS a Pagar"
+      fecha_pago         datetime o None
     """
     r = resumen_desde_pdfs(f931, nomina)
     g = lambda k: float(manual.get(k) or 0.0)
+    descuentos = [(str(c), float(v or 0)) for c, v in manual.get('descuentos', [])]
+    contrib_extra = [(str(c), float(v or 0)) for c, v in manual.get('contribuciones', [])]
+    bancos = [(str(c), float(v or 0)) for c, v in manual.get('bancos', [])]
     mes, anio = f931['mes'], f931['anio']
 
     wb = Workbook()
     ws = wb.active
     ws.title = f"{MESES[mes].capitalize()} {anio}" if mes else "Asiento Sueldos"
-    _aplicar_plantilla(ws)
+    for col, ancho in PLANTILLA['anchos'].items():
+        ws.column_dimensions[col].width = ancho
 
-    def put(ref, valor):
-        ws[ref].value = valor
+    def put(ref, valor=None, estilo=None, texto_de=None):
+        """Escribe `valor` en `ref` con el formato de la celda `estilo` de la plantilla
+        (por defecto, la misma coordenada). `texto_de` toma el rótulo de la plantilla."""
+        c = ws[ref]
+        _copiar_estilo(c, estilo or ref)
+        if texto_de:
+            valor = _texto_plantilla(texto_de)
+        if valor is not None:
+            c.value = valor
+        return c
 
+    def fila(r_dest, r_plant, cols, valores=None):
+        """Copia el formato (y rótulos) de la fila r_plant de la plantilla en r_dest."""
+        valores = valores or {}
+        for col in cols:
+            ref_p = f'{col}{r_plant}'
+            v = valores.get(col, _texto_plantilla(ref_p))
+            put(f'{col}{r_dest}', v, estilo=ref_p)
+
+    # ── Encabezado y salario familiar (filas fijas) ──
     put('B1', f931.get('razon_social') or nomina.get('meta', {}).get('razon_social', ''))
     put('B3', MESES[mes])
     put('I3', anio)
-
-    # Salario familiar
+    for rr in range(5, 9):
+        fila(rr, rr, 'BCD')
+    ws.merge_cells('B5:C5')
     put('C6', r['asig_fliares']); put('D6', r['asig_pagadas'])
     put('C7', r['fne']);          put('D7', 0)
     put('C8', '=C6+C7');          put('D8', '=D6+D7')
 
-    # Aportes (Libro / 931 / Diferencia) y Contribuciones (931)
+    # ── Aportes / Contribuciones ──
+    fila(10, 10, 'BCDEGHI'); fila(11, 11, 'BCDEGHI')
+    ws.merge_cells('B10:E10'); ws.merge_cells('G10:I10')
     aportes = [r['ap_jubilacion'], r['ap_ley19032'], r['ap_os'], r['ap_anssal']]
     contrib = [r['co_jubilacion'], r['co_ley19032'], r['co_os'], r['co_anssal']]
     for i in range(4):
         f = 12 + i
-        put(f'C{f}', manual.get(f'libro_{i}', aportes[i]))
-        put(f'D{f}', aportes[i])
-        put(f'E{f}', f'=D{f}-C{f}')
+        fila(f, f, 'BCDEGH')
+        put(f'C{f}', aportes[i]); put(f'D{f}', aportes[i]); put(f'E{f}', f'=D{f}-C{f}')
         put(f'H{f}', contrib[i])
-    for i, (clave, _) in enumerate(SINDICATOS_APORTES):
+    # descuentos al empleado (columna izquierda) y renglones fijos + SCVO + ART (derecha)
+    for i, (concepto, importe) in enumerate(descuentos):
         f = 16 + i
-        put(f'C{f}', g(clave))
-        put(f'E{f}', f'=D{f}-C{f}')
-    for f, cod in ((16, 407), (17, 406), (18, 412), (19, 409)):
-        put(f'F{f}', cod)
-    put('H19', f931['scvo'])
-    put('H20', f931['lrt'])
-    put('C21', '=SUM(C12:C20)'); put('D21', '=SUM(D12:D20)'); put('E21', '=SUM(E12:E20)')
-    put('H21', '=SUM(H12:H20)+D21+C8')                         # TOTAL 931
-    put('H22', f931['ret_aplicadas_ss'] + f931['ret_aplicadas_os'])
-    put('H23', '=H21-H22')                                     # TOTAL FINAL
-    put('I23', '=H23-C55')                                     # contra lo pagado = detracción
+        fila(f, 17, 'BCDE', {'B': concepto, 'C': importe, 'E': f'=D{f}-C{f}'})
+    derecha = [(cod, etq, None, 17) for cod, etq in CONTRIB_FIJAS]
+    derecha += [(409, 'Seg. Vida Obligatorio', f931['scvo'], 19), (None, 'A.R.T.', f931['lrt'], 20)]
+    for i, (cod, etq, v, r_plant) in enumerate(derecha):
+        f = 16 + i
+        fila(f, r_plant, 'GH', {'G': etq, 'H': v})
+        if cod:
+            put(f'F{f}', cod, estilo=f'F{r_plant}')
+    ult_der = 16 + len(derecha) - 1
+    t = 16 + max(len(descuentos), len(derecha))        # fila de totales (21 en la planilla)
+    fila(t, 21, 'CDE', {'C': f'=SUM(C12:C{t - 1})', 'D': f'=SUM(D12:D{t - 1})', 'E': f'=SUM(E12:E{t - 1})'})
+    put(f'G{t}', estilo='G21', texto_de='G21')
+    put(f'H{t}', f'=SUM(H12:H{ult_der})+D{t}+C8', estilo='H21')        # TOTAL 931
+    put(f'G{t + 1}', estilo='G22', texto_de='G22')
+    put(f'H{t + 1}', f931['ret_aplicadas_ss'] + f931['ret_aplicadas_os'], estilo='H22')
+    put(f'G{t + 2}', estilo='G23', texto_de='G23')
+    put(f'H{t + 2}', f'=H{t}-H{t + 1}', estilo='H23')                     # TOTAL FINAL
+    tot931, tot_final = f'H{t}', f'H{t + 2}'
 
-    put('C24', '=H21')
-    put('C25', '=SUM(C46:C51)+H58')
-    put('C26', '=C24-C25')
+    # ── Devengamiento de sueldos (izquierda) y de cargas sociales (derecha) ──
+    d0 = t + 7
+    fila(d0, 28, 'BCDGHI'); fila(d0 + 1, 29, 'BCDGHI')
+    ws.merge_cells(f'B{d0}:D{d0}'); ws.merge_cells(f'G{d0}:I{d0}')
+    f = d0 + 2
+    fila(f, 30, 'BCD', {'C': g('sueldos')}); r_sueldos = f
+    fila(f + 1, 31, 'BCD', {'D': '=D12+D13+D15'})
+    fila(f + 2, 32, 'BCD', {'D': '=D14'})
+    f += 3
+    for i, (concepto, _) in enumerate(descuentos):
+        fila(f, 33, 'BCD', {'B': concepto, 'D': f'=C{16 + i}'})
+        f += 1
+    fila(f, 38, 'BCDE', {'D': f'=C{r_sueldos}-SUM(D{r_sueldos + 1}:D{f - 1})'}); r_sap = f
+    fila(f + 1, 39, 'BCDE', {'C': f'=C{r_sueldos}', 'D': f'=SUM(D{r_sueldos + 1}:D{r_sap})',
+                             'E': f'=C{f + 1}-D{f + 1}'})
+    fin_izq = f + 1
 
-    # Devengamiento de sueldos
-    put('C30', g('sueldos'))
-    put('D31', '=D12+D13+D15')
-    put('D32', '=D14')
-    for i in range(len(SINDICATOS_APORTES)):
-        put(f'D{33 + i}', f'=C{16 + i}')
-    put('D38', '=C30-SUM(D31:D37)')
-    put('C39', '=C30'); put('D39', '=SUM(D31:D38)'); put('E39', '=C39-D39')
+    f = d0 + 2
+    r_cs = f
+    fila(f, 30, 'GHI')
+    r351, r352, r312, r28 = f + 1, f + 2, f + 3, f + 4
+    fila(r351, 31, 'GHI', {'I': f931['contrib_ss']})
+    fila(r352, 32, 'GHI', {'I': f931['contrib_os']})
+    fila(r312, 33, 'GHI', {'I': f931['lrt']})
+    fila(r28, 34, 'GHI', {'I': f931['scvo']})
+    f = r28 + 1
+    for concepto, importe in contrib_extra:
+        fila(f, 35, 'GHI', {'G': concepto, 'I': importe})
+        f += 1
+    r_tot_cs = f
+    fila(f, 38, 'GHI', {'H': f'=H{r_cs}', 'I': f'=SUM(I{r351}:I{f - 1})'})
+    put(f'H{r_cs}', f'=I{r_tot_cs}', estilo='H30')
+    fin_der = f
 
-    # Devengamiento de cargas sociales (351 = b1 total; la detracción va aparte)
-    put('H30', '=I38')
-    put('I31', f931['contrib_ss']); put('J31', f931['subtotal_contrib_ss']); put('K31', '=J31-I31')
-    put('I32', f931['contrib_os']); put('J32', f931['subtotal_contrib_os']); put('K32', '=J32-I32')
-    put('I33', f931['lrt'])
-    put('I34', f931['scvo'])
-    for i, (clave, _) in enumerate(SINDICATOS_CONTRIB):
-        put(f'I{35 + i}', g(clave))
-    put('H38', '=H30'); put('I38', '=SUM(I31:I37)')
-    for ref, fmt in (('J31', '#,##0.00'), ('J32', '#,##0.00'), ('K31', '#,##0.00'), ('K32', '#,##0.00')):
-        ws[ref].number_format = fmt
-        ws[ref].font = Font(name='Arial', size=10)
+    # ── Intereses por pago tardío (derecha) ──
+    p0 = max(fin_izq, fin_der) + 2
+    fila(p0, 41, 'GH')
+    ws.merge_cells(f'G{p0}:H{p0}')
+    for i, (clave, cod, etq) in enumerate(INTERESES):
+        rr = p0 + 1 + i
+        fila(rr, 42 + i, 'FGH', {'F': cod, 'G': etq, 'H': g(clave)})
+    r_tot_int = p0 + 6
+    fila(r_tot_int, 47, 'GH', {'H': f'=SUM(H{p0 + 1}:H{p0 + 5})'})
 
-    # Intereses por pago tardío
-    for i, (clave, cod, _) in enumerate(INTERESES):
-        put(f'F{42 + i}', cod)
-        put(f'H{42 + i}', g(clave))
-    put('H47', '=SUM(H42:H46)')
+    # ── Detracción (fuera del cuadro de cargas sociales, como en la planilla) ──
+    # Subtotal 931 = b1 − b2 − b3 (S.S.) y b1 − b2 (O.S.); la diferencia es la detracción.
+    r_det = p0 + 17                                  # fila del asiento de detracción (58 en la planilla)
+    resta_ss = f'-H{r_det}' + (f"-{f931.get('asig_compensadas', 0)}" if f931.get('asig_compensadas') else '')
+    resta_os = f"-{f931['excedentes_os']}" if f931.get('excedentes_os') else ''
+    for rr, resta in ((r351, resta_ss), (r352, resta_os)):
+        put(f'J{rr}', f'=I{rr}{resta}', estilo='C25')
+        put(f'K{rr}', f'=J{rr}-I{rr}', estilo='C25')
+        ws[f'J{rr}'].border = Border()
+        ws[f'K{rr}'].border = Border()
 
-    # Pago DDJJ SUSS
-    put('B43', f'PAGO DDJJ SUSS {mes:02d}/{anio}')
-    if manual.get('fecha_pago'):
-        put('C44', manual['fecha_pago'])
-    pago = [f931['aportes_ss_pagar'], f931['aportes_os_pagar'], f931['subtotal_contrib_ss'],
-            f931['subtotal_contrib_os'], f931['lrt'], f931['scvo']]
-    for i, v in enumerate(pago):
-        put(f'C{46 + i}', v)
-        put(f'D{46 + i}', 0)
+    # ── Pago DDJJ SUSS (izquierda) ──
+    q = p0 + 2
+    fila(q, 43, 'BCD', {'B': f'PAGO DDJJ SUSS {mes:02d}/{anio}'})
+    ws.merge_cells(f'B{q}:D{q}')
+    fila(q + 1, 44, 'BCD', {'C': manual.get('fecha_pago')})
+    fila(q + 2, 45, 'BCD')
+    ws.merge_cells(f'C{q + 1}:C{q + 2}')
+    debe = [('Aporte Seg. Social (301)', f931['aportes_ss_pagar']),
+            ('Aporte Obra Social (302)', f931['aportes_os_pagar']),
+            ('Contrib. Seg. Social (351)', f'=J{r351}'),
+            ('Contrib. Obra Social (352)', f'=J{r352}'),
+            ('Ley Riesgo de Trab.  (312)', f'=I{r312}'),
+            ('Seg. Vida Obligatorio (28)', f'=I{r28}')]
+    rr = q + 3
+    for i, (etq, v) in enumerate(debe):
+        fila(rr, 46 + i, 'BCD', {'B': etq, 'C': v, 'D': 0})
+        rr += 1
+    r_debe_fin = rr - 1
     saldo = round(f931['retenciones_periodo'] - f931['ret_aplicadas_ss'] - f931['ret_aplicadas_os'], 2)
-    put('C52', max(saldo, 0.0))
-    put('C53', '=H47')
-    put('C54', f931['retenciones_periodo'])
-    put('B55', f"a {manual.get('banco') or 'Banco'}")
-    put('C55', f931['total_ingresa'])
-    put('C56', '=H47')
-    put('C57', 0)
-    if saldo < 0:   # se usaron retenciones de períodos anteriores
-        put('B58', 'a Saldo a favor Suss')
-        put('C58', -saldo)
-        for ref in ('B58', 'C58'):
-            ws[ref].font = Font(name='Arial', size=10)
-        ws['C58'].number_format = ws['C57'].number_format
-    put('C59', '=H23-C55')                                     # Control 931
+    fila(rr, 52, 'BC', {'C': max(saldo, 0.0)}); rr += 1
+    fila(rr, 53, 'BC', {'C': f'=H{r_tot_int}'}); rr += 1
+    r_haber_ini = rr
+    fila(rr, 54, 'BC', {'C': f931['retenciones_periodo']}); rr += 1
+    if not bancos:
+        bancos = [('Banco', f931['total_ingresa'])]
+    r_banco_ini = rr
+    for cuenta, importe in bancos:
+        nombre = cuenta if cuenta.lower().startswith('a ') else f'a {cuenta}'
+        fila(rr, 55, 'BC', {'B': nombre, 'C': importe})
+        rr += 1
+    r_banco_fin = rr - 1
+    fila(rr, 56, 'BC', {'C': f'=H{r_tot_int}'}); rr += 1
+    if saldo < 0:                  # se usaron retenciones de períodos anteriores
+        fila(rr, 57, 'BC', {'B': 'a Saldo a favor Suss', 'C': -saldo}); rr += 1
+    r_sap = rr                     # lo que no se pagó por banco queda a pagar
+    fila(rr, 57, 'BC', {'C': f"={f931['total_ingresa']}-SUM(C{r_banco_ini}:C{r_banco_fin})"})
+    rr += 2
+    fila(rr, 59, 'BC', {'C': f'={tot_final}-SUM(C{r_banco_ini}:C{r_banco_fin})-C{r_sap}'})   # Control 931
+    put(f'I{t + 2}', f'={tot_final}-SUM(C{r_banco_ini}:C{r_banco_fin})-C{r_sap}', estilo='I23')
 
-    # Intereses a pagar / SUSS a pagar / Detracción
-    put('H50', '=H47')
-    put('H54', 0)
-    put('H58', f931['detraccion'])
-    put('H59', f931['detraccion'])
+    # ── Total 931 vs asientos (izquierda, debajo del cuadro de aportes) ──
+    fila(t + 3, 24, 'BC', {'C': f'={tot931}'})
+    fila(t + 4, 25, 'BC', {'C': f'=SUM(C{q + 3}:C{r_debe_fin})+H{r_det}'})
+    fila(t + 5, 26, 'BC', {'C': f'=C{t + 3}-C{t + 4}'})
+
+    # ── Asientos de intereses, SUSS a pagar y detracción (derecha) ──
+    a0 = p0 + 8
+    fila(a0, 49, 'FGH')
+    fila(a0 + 1, 50, 'FGH', {'H': f'=H{r_tot_int}'})
+    fila(a0 + 2, 51, 'FGH', {'H': None})
+    fila(a0 + 4, 53, 'FGH')
+    fila(a0 + 5, 54, 'FGH', {'H': f'=C{r_sap}'})
+    fila(a0 + 6, 55, 'FGH', {'H': None})
+    fila(a0 + 8, 57, 'FGH', {'H': None})
+    fila(r_det, 58, 'FGH', {'H': f931['detraccion']})
+    fila(r_det + 1, 59, 'FGH', {'H': f931['detraccion']})
+    fila(r_det + 2, 60, 'FGH', {'H': None})
 
     wb.save(output)
