@@ -4339,6 +4339,142 @@ def generar_zip_retenciones_arca(csv_text: str, periodo_yyyymm: str, *, now=None
     return buf.getvalue(), zip_name
 
 
+# ─── Retenciones ARBA (TXT descargado de ARBA → .zip Portal IVA) ─────────────────
+#
+# ARBA entrega dos TXT de ancho fijo (estilo SIFERE, jurisdicción 902 = Bs. As.):
+#
+#   CR (Retenciones), 90 chars:  "01" + "902" + CUIT(13) + Fecha(10) + Sucursal(5)
+#       + Nro constancia(20) + Tipo cbte(1) + Letra(1) + Nro cbte original(20) + Importe(15)
+#   CT (Retenciones SIRTAC), 79 chars:  "902" + CUIT(13) + Fecha(10) + Sucursal(4)
+#       + Nro constancia(16) + Tipo cbte(1) + Letra(1) + Nro cbte original(20) + Importe(11)
+#
+# Ambos comparten la estructura "prefijo + CUIT con guiones + fecha", así que el
+# formato se reconoce por el largo del prefijo (5 = CR, 3 = SIRTAC).
+
+_ARBA_RET_RE = re.compile(r'^(\d{3}|\d{5})(\d{2}-\d{8}-\d)(\d{2}/\d{2}/\d{4})')
+# Largo de (sucursal, nro constancia) según el prefijo
+_ARBA_RET_LAYOUT = {5: (5, 20), 3: (4, 16)}
+
+
+def _parse_importe_arba(s: str) -> float:
+    s = (s or '').strip()
+    signo = -1 if s.startswith('-') else 1
+    s = s.lstrip('-').replace('.', '').replace(',', '.')
+    return signo * float(s)
+
+
+def parsear_linea_retencion_arba(linea: str):
+    """Parsea una línea de los TXT de retenciones de ARBA (CR o CT/SIRTAC).
+
+    Devuelve un dict o None si la línea no tiene el formato. Campos:
+      sirtac (bool), cuit ('30-12345678-9'), cuit_limpio, fecha ('DD/MM/YYYY'),
+      pv / nro (sucursal y constancia tal cual), pv_norm / nro_norm (sin ceros),
+      tipo_comp, letra, nro_comp_original, monto (float, con signo).
+    """
+    linea = (linea or '').rstrip('\r\n').strip()
+    m = _ARBA_RET_RE.match(linea)
+    if not m:
+        return None
+    pref = len(m.group(1))
+    len_pv, len_nro = _ARBA_RET_LAYOUT[pref]
+    pos = m.end()
+    pv = linea[pos:pos + len_pv]; pos += len_pv
+    nro = linea[pos:pos + len_nro]; pos += len_nro
+    tipo_c = linea[pos:pos + 1]; pos += 1
+    letra = linea[pos:pos + 1]; pos += 1
+    nro_orig = linea[pos:pos + 20]; pos += 20
+    importe_s = linea[pos:]
+    if not (pv.isdigit() and nro.isdigit()) or not importe_s.strip():
+        return None
+    try:
+        monto = _parse_importe_arba(importe_s)
+    except ValueError:
+        return None
+    cuit = m.group(2)
+    return {
+        'sirtac':            pref == 3,
+        'cod_jur':           m.group(1),
+        'cuit':              cuit,
+        'cuit_limpio':       cuit.replace('-', ''),
+        'fecha':             m.group(3),
+        'pv':                pv,
+        'pv_norm':           pv.lstrip('0') or '0',
+        'nro':               nro,
+        'nro_norm':          nro.lstrip('0') or '0',
+        'tipo_comp':         tipo_c.strip(),
+        'letra':             letra.strip(),
+        'nro_comp_original': nro_orig.strip(),
+        'monto':             monto,
+    }
+
+
+def parsear_retenciones_arba_txt(content: str) -> list:
+    """Parsea un TXT de retenciones de ARBA (CR o SIRTAC). Ignora líneas que no
+    tienen el formato. Lanza ValueError si no reconoce ninguna."""
+    registros = [r for r in (parsear_linea_retencion_arba(l) for l in content.splitlines()) if r]
+    if not registros:
+        raise ValueError(
+            "El archivo no parece un TXT de retenciones de ARBA "
+            "(ni CR de retenciones ni CT de retenciones SIRTAC)."
+        )
+    return registros
+
+
+def transformar_retenciones_arba_a_csv(registros: list, razones: dict = None,
+                                       tipo_cbte_positivo: str = '99',
+                                       columna_importe: str = 'iibb'):
+    """Arma el CSV Portal IVA (mismo layout que `transformar_retenciones_a_csv_arca`)
+    a partir de los registros de `parsear_retenciones_arba_txt`.
+
+      - Fecha de Emisión = fecha de la retención
+      - Tipo Cbte = `tipo_cbte_positivo` ('99'/'80'); importe negativo → '3' (NC) en valor absoluto
+      - PV = sucursal de la constancia (sin ceros); Nro = últimos 8 dígitos de la constancia
+      - Nro. Doc. Vendedor = CUIT del agente; Denominación = `razones[cuit_limpio]` (o vacío)
+      - Importe Total = importe retenido; además va en la columna 15
+        (Percepciones de Ingresos Brutos) si columna_importe == 'iibb', o en la 14
+        (Otros Imp. Nac., igual que IVA/Ganancias) si columna_importe == 'nac'.
+
+    Devuelve (csv_text, periodo_yyyymm).
+    """
+    from collections import Counter
+    from datetime import datetime as _dt
+
+    razones = razones or {}
+    idx_col = 13 if columna_importe == 'nac' else 14  # 0-indexed: col 14 / col 15
+    rows, meses = [], []
+    for r in registros:
+        fecha_iso = _fmt_fecha_iso(r['fecha'])
+        if len(fecha_iso) == 10:
+            meses.append(fecha_iso[:4] + fecha_iso[5:7])
+        es_nc = r['monto'] < 0
+        importe_s = _fmt_importe_arg(abs(r['monto']))
+        nro8 = r['nro'][-8:].lstrip('0') or '0'
+        fila = [
+            fecha_iso,
+            '3' if es_nc else tipo_cbte_positivo,
+            r['pv_norm'],
+            nro8,
+            '80',
+            r['cuit_limpio'],
+            str(razones.get(r['cuit_limpio']) or '').replace('"', '').replace(';', ','),
+            importe_s,
+            'PES',
+            '1,00',
+        ] + [''] * 22
+        fila[idx_col] = importe_s
+        rows.append(fila)
+
+    periodo = Counter(meses).most_common(1)[0][0] if meses else _dt.now().strftime('%Y%m')
+
+    buf = io.StringIO()
+    buf.write(';'.join(f'"{h}"' for h in RETENCIONES_OUTPUT_HEADERS) + '\n')
+    quoted_cols = {6, 8}
+    for fila in rows:
+        buf.write(';'.join(f'"{v}"' if (i in quoted_cols and v != '') else str(v)
+                           for i, v in enumerate(fila)) + '\n')
+    return buf.getvalue(), periodo
+
+
 def main():
     # Forzar UTF-8 en la consola de Windows (solo cuando se corre como script)
     import sys, io

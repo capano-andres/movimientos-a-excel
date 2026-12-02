@@ -24,7 +24,8 @@ def _patched_sheet_init(self, *args, **kwargs):
     self.utter_max_rows = 1048576
 _xlrd_sheet.Sheet.__init__ = _patched_sheet_init
 
-from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc
+from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc, parsear_retenciones_arba_txt, transformar_retenciones_arba_a_csv, parsear_linea_retencion_arba
+from datetime import datetime, timedelta
 
 def arca_credenciales():
     """(cert, key, cuit_representada) desde st.secrets["arca"], o None si no está configurado."""
@@ -53,6 +54,212 @@ def obtener_razon_social_arca(cuit):
             return None
         raise
     return datos.get("nombre") or None
+
+
+def buscar_razones_sociales_arca(cuits):
+    """{cuit: razón social} buscando en el padrón de ARCA, con barra de progreso.
+    Los CUITs que no se encuentran quedan fuera del dict. Devuelve (razones, error):
+    error es None, o el motivo por el que no se pudo consultar (sin certificado,
+    auth/conexión)."""
+    cuits = sorted(set(cuits))
+    if not cuits:
+        return {}, None
+    if not arca_credenciales():
+        return {}, "falta configurar el certificado de ARCA en los Secrets."
+    from arca_padron import ArcaError
+    razones = {}
+    prog_text = f"Buscando {len(cuits)} razones sociales en ARCA..."
+    barra = st.progress(0, text=prog_text)
+    try:
+        for i, ck in enumerate(cuits):
+            try:
+                rz = obtener_razon_social_arca(ck)
+            except ArcaError as e:
+                return razones, str(e)  # auth/conexión: no seguir consultando
+            if rz:
+                razones[ck] = rz
+            barra.progress((i + 1) / len(cuits), text=prog_text)
+    finally:
+        barra.empty()
+    return razones, None
+
+
+RET_ARBA = "ARBA (IIBB Bs.As.)"
+COL_ARBA_IIBB = "Percepciones de Ingresos Brutos"
+COL_ARBA_NAC = "Otros Imp. Nac. (como IVA/Ganancias)"
+
+
+def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
+    """Herramienta 12, opción ARBA: TXT de retenciones de ARBA (CR) y de retenciones
+    SIRTAC (CT) → un .zip Portal IVA por cada tipo, para importar en Mendez/Addisyc."""
+    st.markdown('<div class="card"><div class="card-label">02 · TXT de ARBA (retenciones y/o SIRTAC)</div>', unsafe_allow_html=True)
+    st.caption(
+        "Subí los TXT descargados de ARBA: el de **retenciones** (…CR….txt) y/o el de "
+        "**retenciones SIRTAC** (…CT….txt). Se reconocen solos por su formato."
+    )
+    archivos = st.file_uploader(
+        "TXT ARBA",
+        type=["txt"],
+        accept_multiple_files=True,
+        label_visibility="collapsed",
+        key="ret_arba_txt",
+    )
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    # Si cambian los archivos, descartar lo calculado con los anteriores.
+    firma = tuple(sorted((f.name, f.size) for f in archivos or []))
+    if st.session_state.get('ret_arba_firma') != firma:
+        for k in ('ret_arba_registros', 'ret_arba_tabla', 'ret_arba_resultados', 'ret_arba_editor'):
+            st.session_state.pop(k, None)
+        st.session_state['ret_arba_firma'] = firma
+
+    if not archivos:
+        st.markdown("""
+        <div style="text-align: center; padding: 2rem 1rem; font-family: 'Space Mono', monospace;
+                    font-size: 0.72rem; color: #6b7280; letter-spacing: 0.12em;">
+            SUBÍ LOS TXT DE ARBA · RETENCIONES / SIRTAC
+        </div>
+        """, unsafe_allow_html=True)
+        return
+
+    # ── 03 · Razones sociales: ARCA + edición manual ─────────────────────────────
+    st.markdown('<div class="card"><div class="card-label">03 · Razones sociales de los agentes</div>', unsafe_allow_html=True)
+    st.caption(
+        "Los TXT de ARBA no traen la razón social. Se buscan en el padrón de ARCA "
+        "(igual que en Consulta de CUIT) y las que falten se completan a mano en la tabla."
+    )
+    if st.button("⬡  Leer TXT y buscar razones sociales en ARCA", key="ret_arba_buscar"):
+        try:
+            registros = []
+            for f in archivos:
+                try:
+                    registros += parsear_retenciones_arba_txt(f.getvalue().decode("latin-1", errors="replace"))
+                except ValueError as ve:
+                    raise ValueError(f"{f.name}: {ve}")
+
+            razones, error_arca = buscar_razones_sociales_arca(r['cuit_limpio'] for r in registros)
+            if error_arca:
+                st.warning(f"No se pudieron buscar las razones sociales en ARCA: {error_arca} "
+                           f"Completalas a mano en la tabla.")
+
+            por_cuit = {}
+            for r in registros:
+                d = por_cuit.setdefault(r['cuit_limpio'], {'cuit': r['cuit'], 'n': 0, 'total': 0.0, 'tipos': set()})
+                d['n'] += 1
+                d['total'] += r['monto']
+                d['tipos'].add('SIRTAC' if r['sirtac'] else 'ARBA')
+            st.session_state['ret_arba_tabla'] = pd.DataFrame([{
+                'CUIT': d['cuit'],
+                'Razón social': razones.get(ck, ''),
+                'Origen': 'ARCA' if ck in razones else '⚠ Completar',
+                'Tipo': ' + '.join(sorted(d['tipos'])),
+                'Retenciones': d['n'],
+                'Total': round(d['total'], 2),
+            } for ck, d in sorted(por_cuit.items())])
+            st.session_state['ret_arba_registros'] = registros
+            for k in ('ret_arba_resultados', 'ret_arba_editor'):
+                st.session_state.pop(k, None)
+        except ValueError as ve:
+            st.error(f"Error de validación: {ve}")
+        except Exception as e:
+            st.error(f"Error al procesar: {e}")
+            import traceback
+            st.code(traceback.format_exc())
+
+    tabla = st.session_state.get('ret_arba_tabla')
+    if tabla is None:
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+    editada = st.data_editor(
+        tabla,
+        key="ret_arba_editor",
+        hide_index=True,
+        use_container_width=True,
+        disabled=['CUIT', 'Origen', 'Tipo', 'Retenciones', 'Total'],
+        column_config={
+            'Razón social': st.column_config.TextColumn('Razón social', help="Editable", max_chars=200),
+            'Total': st.column_config.NumberColumn('Total', format="%.2f"),
+        },
+    )
+    razones = {
+        re.sub(r'\D', '', str(c)): str(rz or '').strip()
+        for c, rz in zip(editada['CUIT'], editada['Razón social'])
+    }
+    faltan = [c for c, rz in zip(editada['CUIT'], editada['Razón social']) if not str(rz or '').strip()]
+    if faltan:
+        st.warning(f"Faltan {len(faltan)} razones sociales: " + ", ".join(faltan))
+    else:
+        st.success(f"✓ {len(editada)} CUITs con razón social")
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    # Si se editó una razón social después de generar, el .zip quedó viejo.
+    res_prev = st.session_state.get('ret_arba_resultados')
+    if res_prev and res_prev[0].get('razones') != razones:
+        st.session_state.pop('ret_arba_resultados', None)
+
+    # ── 04 · Generar ─────────────────────────────────────────────────────────────
+    st.markdown('<div class="card"><div class="card-label">04 · Generar .zip Portal IVA</div>', unsafe_allow_html=True)
+    if faltan:
+        st.caption("Completá todas las razones sociales para generar el .zip.")
+    if st.button("⬡  Generar .zip", key="ret_arba_btn", disabled=bool(faltan)):
+        try:
+            registros = st.session_state['ret_arba_registros']
+            grupos = [("Retenciones ARBA", [r for r in registros if not r['sirtac']]),
+                      ("Retenciones SIRTAC", [r for r in registros if r['sirtac']])]
+            grupos = [(n, regs) for n, regs in grupos if regs]
+
+            # Mendez/Addisyc importa un concepto por archivo: un .zip por tipo. El
+            # SIRTAC se fecha un minuto después para que los dos .zip no se llamen igual.
+            ahora = datetime.now()
+            resultados = []
+            for i, (nombre, regs) in enumerate(grupos):
+                csv_text, periodo = transformar_retenciones_arba_a_csv(
+                    regs, razones, tipo_cbte_pos, columna_importe)
+                zip_bytes, zip_name = generar_zip_retenciones_arca(
+                    csv_text, periodo, now=ahora + timedelta(minutes=i))
+                resultados.append({
+                    'nombre': nombre, 'zip_bytes': zip_bytes, 'zip_name': zip_name,
+                    'count': len(regs), 'periodo': periodo,
+                    'total': round(sum(r['monto'] for r in regs), 2),
+                    'razones': dict(razones),
+                })
+            st.session_state['ret_arba_resultados'] = resultados
+
+            st.success("✓ .zip generado correctamente")
+            chips = ''.join(
+                f'<div class="stat-chip"><div class="stat-val">{r["count"]}</div>'
+                f'<div class="stat-lbl">{r["nombre"].upper()}</div></div>'
+                f'<div class="stat-chip"><div class="stat-val">$ {r["total"]:,.2f}</div>'
+                f'<div class="stat-lbl">TOTAL {r["nombre"].split()[-1].upper()}</div></div>'
+                for r in resultados
+            )
+            st.markdown(
+                f'<div class="stats-row">{chips}'
+                f'<div class="stat-chip"><div class="stat-val">{tipo_cbte_pos}</div><div class="stat-lbl">TIPO CBTE</div></div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        except ValueError as ve:
+            st.error(f"Error de validación: {ve}")
+        except Exception as e:
+            st.error(f"Error al procesar: {e}")
+            import traceback
+            st.code(traceback.format_exc())
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    resultados = st.session_state.get('ret_arba_resultados')
+    if resultados:
+        st.markdown('<div class="card"><div class="card-label">05 · Descargar</div>', unsafe_allow_html=True)
+        for i, r in enumerate(resultados):
+            st.download_button(
+                label=f"↓  .zip {r['nombre']} ({r['periodo']}) · {r['count']} registros",
+                data=r['zip_bytes'],
+                file_name=r['zip_name'],
+                mime="application/zip",
+                use_container_width=True,
+                key=f"dl_ret_arba_{i}",
+            )
+        st.markdown('</div>', unsafe_allow_html=True)
 
 
 # --- Page Config ---
@@ -490,7 +697,7 @@ TOOL_CM05 = "Papeles de Trabajo CM05"
 TOOL_CRUCE_DEDUCCIONES = "Cruce de Deducciones"
 TOOL_IMPORTACION = "Importacion Compras (TXT + ZIP ARCA -> ZIPs por Concepto)"
 TOOL_VENTAS_CITI = "Armado .zip Importacion Ventas / CITI (ZIP ARCA -> VENTAS.txt + ALICUOTAS.txt)"
-TOOL_RETENCIONES = "Importacion Retenciones IVA / Ganancias (XLS ARCA -> .zip Portal IVA)"
+TOOL_RETENCIONES = "Importacion Retenciones IVA / Ganancias / ARBA (XLS ARCA o TXT ARBA -> .zip Portal IVA)"
 TOOL_CONSULTA_CUIT = "Consulta de CUIT (Padrón ARCA)"
 
 herramienta = st.selectbox(
@@ -4788,6 +4995,14 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
             if not linea_strip[0].isdigit():
                 continue
 
+            # TXT de retenciones SIRTAC (CT): otro ancho de campos (prefijo "902" de
+            # 3 chars, sucursal de 4, constancia de 16). Siempre son retenciones.
+            reg_sirtac = parsear_linea_retencion_arba(linea_strip)
+            if reg_sirtac and reg_sirtac['sirtac']:
+                reg_sirtac.update({'tipo_reg': 'R', 'tipo_comp': 'SIRTAC'})
+                retenciones.append(reg_sirtac)
+                continue
+
             try:
                 # Campos comunes a ambas secciones
                 # Formato (0-indexed):
@@ -4884,6 +5099,17 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
         key="cruce_arba_txt_arba"
     )
 
+    # ARBA · Retenciones: el TXT de retenciones SIRTAC (CT) se suma al cruce.
+    uploaded_arba_sirtac = None
+    if organismo == "ARBA" and tipo_cruce_sel == "Retenciones":
+        uploaded_arba_sirtac = st.file_uploader(
+            "TXT de retenciones SIRTAC de ARBA (…CT….txt) — opcional: si lo subís, "
+            "el cruce incluye las retenciones SIRTAC de Mendez",
+            type=["txt"],
+            label_visibility="visible",
+            key="cruce_arba_txt_sirtac"
+        )
+
     st.markdown('</div>', unsafe_allow_html=True)
 
     # ── Procesamiento con ambos archivos ────────────────────────────────────────────
@@ -4921,6 +5147,14 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                         if organismo == "ARBA":
                             arba_content = uploaded_arba_txt_arba.getvalue().decode("latin-1", errors="replace")
                             arba_data    = parsear_arba_iibb(arba_content, tipo_default=tipo_default_arba)
+                            if uploaded_arba_sirtac is not None:
+                                sirtac_content = uploaded_arba_sirtac.getvalue().decode("latin-1", errors="replace")
+                                sirtac_regs = [r for r in parsear_arba_iibb(sirtac_content, tipo_default="R")['retenciones']
+                                               if r.get('sirtac')]
+                                if not sirtac_regs:
+                                    st.warning(f"{uploaded_arba_sirtac.name} no tiene retenciones SIRTAC "
+                                               f"con el formato de ARBA; se ignora.")
+                                arba_data['retenciones'] = arba_data['retenciones'] + sirtac_regs
                         elif organismo == "AGIP":
                             agip_content = uploaded_arba_txt_arba.getvalue()
                             arba_data    = parsear_agip_iibb(agip_content)
@@ -4942,6 +5176,11 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                         registros_activos = retenciones
                     else:
                         registros_activos = percepciones + retenciones
+
+                    # SIRTAC entra al cruce sólo en ARBA · Retenciones y si el organismo
+                    # trae retenciones SIRTAC (TXT CT, en el uploader propio o en el principal).
+                    incluir_sirtac = (organismo == "ARBA" and tipo_default_arba == "R"
+                                      and any(r.get('sirtac') for r in registros_activos))
 
                     if tipo_default_arba == "P":
                         label_tipo = "Percepciones"
@@ -4971,6 +5210,9 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                         else:
                             kw_mendez = ("BS.AS", "BSAS", "BS AS", "BUENOS AIRES")
                             excl_mendez = ("SIRCREB", "SIRTAC", "BCO", "GCIAS", "IVA", "BANCO", "BANCAR")
+                            if incluir_sirtac:
+                                label_tipo = "Retenciones + SIRTAC"
+                                excl_mendez = tuple(x for x in excl_mendez if x != "SIRTAC")
                     else:
                         label_tipo = "Percepciones + Retenciones"
                         if organismo == "AGIP":
@@ -5006,6 +5248,9 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 if not nombre or nombre in IVA_RATES_SET:
                                     return False
                                 nu = nombre.upper()
+                                # Retenciones SIRTAC (en Mendez no siempre dicen "RET" ni la provincia)
+                                if incluir_sirtac and "SIRTAC" in nu:
+                                    return True
                                 # Debe contener la keyword de tipo (PERC o RET)
                                 if tipo_reg == "P" and "PERC" not in nu:
                                     return False
@@ -6573,7 +6818,7 @@ elif herramienta == TOOL_RETENCIONES:
     st.markdown('<div class="card"><div class="card-label">01 · Tipo de retención</div>', unsafe_allow_html=True)
     tipo_ret = st.radio(
         "Elegí el impuesto a procesar:",
-        options=["IVA", "Ganancias"],
+        options=["IVA", "Ganancias", RET_ARBA],
         horizontal=True,
         key="ret_tipo",
     )
@@ -6588,11 +6833,24 @@ elif herramienta == TOOL_RETENCIONES:
     # previos para no mostrar descargas viejas.
     if (st.session_state.get('ret_last_tipo') != tipo_ret
             or st.session_state.get('ret_last_tipo_cbte') != tipo_cbte_pos):
-        for k in ('ret_zip_bytes', 'ret_zip_name', 'ret_count', 'ret_periodo', 'ret_tipo_generado'):
+        for k in ('ret_zip_bytes', 'ret_zip_name', 'ret_count', 'ret_periodo', 'ret_tipo_generado',
+                  'ret_arba_resultados'):
             st.session_state.pop(k, None)
         st.session_state['ret_last_tipo'] = tipo_ret
         st.session_state['ret_last_tipo_cbte'] = tipo_cbte_pos
+    if tipo_ret == RET_ARBA:
+        col_imp_lbl = st.radio(
+            "Columna del importe en el CSV:",
+            options=[COL_ARBA_IIBB, COL_ARBA_NAC],
+            horizontal=True,
+            key="ret_arba_col",
+            help="Además de 'Importe Total', la retención se informa en esta columna del CSV del Portal IVA.",
+        )
     st.markdown('</div>', unsafe_allow_html=True)
+
+    if tipo_ret == RET_ARBA:
+        render_importacion_retenciones_arba(tipo_cbte_pos, 'nac' if col_imp_lbl == COL_ARBA_NAC else 'iibb')
+        st.stop()
 
     st.markdown(f'<div class="card"><div class="card-label">02 · Archivo {tipo_ret} (.xls / .xlsx)</div>', unsafe_allow_html=True)
     st.caption(f"Subí el XLS de Mis Retenciones de {tipo_ret} descargado de ARCA.")

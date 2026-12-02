@@ -63,7 +63,7 @@ graph TD
         B --> H9["9. Cruce Deducciones TXT"]
         B --> H10["10. Importación Compras (TXT + ZIP ARCA → ZIPs por Concepto)"]
     B --> H11["11. Armado .zip Importación Ventas / CITI (ZIP ARCA → VENTAS.txt + ALICUOTAS.txt)"]
-    B --> H12["12. Importación Retenciones IVA / Ganancias (XLS ARCA → .zip Portal IVA)"]
+    B --> H12["12. Importación Retenciones IVA / Ganancias / ARBA (XLS ARCA o TXT ARBA → .zip Portal IVA)"]
     end
 
     subgraph "Backend - extractor_movimientos.py"
@@ -942,7 +942,7 @@ Cruza y concilia los comprobantes de retenciones/percepciones fiscales originado
 
 | Organismo | Archivo de entrada | Parser |
 |-----------|-------------------|--------|
-| **ARBA** | TXT posicional con auto-detección de formato CR | `parsear_arba_iibb()` |
+| **ARBA** | TXT posicional con auto-detección de formato CR; en Retenciones, además el TXT de **retenciones SIRTAC** (CT) | `parsear_arba_iibb()` |
 | **AGIP** | CSV con columnas estándar | `parsear_agip_iibb()` |
 | **IVA** | XLS de Mis Retenciones/Percepciones ARCA | `parsear_iva_xls()` |
 | **Ganancias** | XLS de Mis Retenciones/Percepciones ARCA | `parsear_iva_xls()` (mismo parser) |
@@ -959,6 +959,8 @@ Cruza y concilia los comprobantes de retenciones/percepciones fiscales originado
 8. **Empareja comprobante por comprobante con el motor de matching** (ver siguiente sección).
 9. **Computa el Estado** por comprobante y por CUIT con un único criterio (pantalla = Excel).
 10. Genera Excel con hasta **6 hojas**.
+
+**ARBA · Retenciones + SIRTAC:** con organismo ARBA y tipo Retenciones aparece un segundo uploader opcional para el **TXT de retenciones SIRTAC** de ARBA (`…CT….txt`, 79 chars/línea). `parsear_arba_iibb()` reconoce esas líneas (prefijo `902` de 3 chars en vez de 5) con `parsear_linea_retencion_arba()` y las marca `sirtac=True`, `Tipo Comp. = SIRTAC`. Si el organismo trae alguna retención SIRTAC (subida en ese uploader o en el principal), el cruce pasa a **"Retenciones + SIRTAC"**: del lado Mendez se deja de excluir `SIRTAC` y se toma todo sub-concepto que contenga `SIRTAC` (aunque no diga `RET` ni la provincia). Sin TXT SIRTAC el cruce queda igual que antes (SIRTAC excluido). Ojo: Mendez no distingue la jurisdicción del SIRTAC, así que se suma todo lo que diga SIRTAC.
 
 **Signos:** en Mendez las NC se invierten a negativo. En AGIP y en el XLS de IVA/Ganancias, una **Nota de Crédito informada en positivo** se pasa a negativo (`_es_nota_credito()`: tipo que empieza con "NC" o contiene "NOTA" + "CRED"; no confunde la "Factura de Crédito Electrónica MiPyME"). AGIP toma también los **montos negativos** (anulaciones); antes quedaban en $0.
 
@@ -1261,7 +1263,9 @@ Suma de anchos: 3+5+20+15+4+15 = **62** ✓
 
 ---
 
-#### 12. Importación Retenciones IVA / Ganancias (XLS ARCA → .zip Portal IVA)
+#### 12. Importación Retenciones IVA / Ganancias / ARBA (XLS ARCA o TXT ARBA → .zip Portal IVA)
+
+> La opción **ARBA (IIBB Bs.As.)** del radio de impuesto toma los TXT de ARBA en lugar del XLS de ARCA; ver "Opción ARBA" al final de esta sección.
 
 Convierte los XLS de **"Mis Retenciones/Percepciones"** de ARCA en un `.zip` con un CSV adentro byte-equivalente al que produce el Portal IVA de ARCA, listo para alimentar al sistema interno (Mendez) sin retoques. Reemplaza el flujo manual con el template Excel `FORMULA PARA IMPORTAR RETENCIONES V.2.0.xlsx` (pegar datos en hoja `mis re` → exportar la hoja con fórmulas a CSV → empaquetar a mano).
 
@@ -1338,6 +1342,24 @@ Desglose: PV=`20` y Nro=`26079026` salen del slicing del **Número Certificado**
 - Patrón de empaquetado ZIP en memoria (`zipfile.ZipFile(BytesIO, 'w')`) — herramientas 4, 10, 11.
 - Patrón de `st.session_state` para persistir bytes de descarga entre re-runs — mismo patrón de la herramienta 11 (CITI Ventas) y la 2 (modo Edición .zip).
 - Sistema de cards `.card / .card-label / .stats-row / .stat-chip` del CSS global ([app.py:64-477](app.py#L64-L477)).
+
+**Opción ARBA (IIBB Bs.As.) — TXT de ARBA → .zip Portal IVA**
+
+Importa a Mendez/Addisyc las retenciones de IIBB que ARBA informa al contribuyente. Se suben (uploader múltiple) los TXT descargados de ARBA, que se reconocen solos por su formato (`parsear_linea_retencion_arba()` en [extractor_movimientos.py](extractor_movimientos.py)):
+
+| Archivo | Largo | Layout (estilo SIFERE, jurisdicción 902) |
+|---|---|---|
+| **CR** — retenciones (`{CUIT}CR{MMAAAA}{fecha}.txt`) | 90 | `01902` (5) · CUIT agente con guiones (13) · Fecha DD/MM/AAAA (10) · Sucursal (5) · Nro constancia (20) · Tipo cbte (1) · Letra (1) · Nro cbte original (20) · Importe con coma (15) |
+| **CT** — retenciones SIRTAC (`{CUIT}CT{MMAAAA}{fecha}.txt`) | 79 | `902` (3) · CUIT agente (13) · Fecha (10) · Sucursal (4) · Nro constancia (16) · Tipo cbte (1) · Letra (1) · Nro cbte original (20) · Importe (11) |
+
+**Razones sociales (card 03):** los TXT de ARBA no traen el nombre del agente. El botón **Leer TXT y buscar razones sociales en ARCA** parsea los TXT y consulta cada CUIT en el padrón de ARCA (`buscar_razones_sociales_arca()` → `obtener_razon_social_arca()`, el mismo web service que la herramienta 13, cacheado). Muestra un `st.data_editor` con una fila por CUIT (CUIT, **Razón social** editable, Origen `ARCA` / `⚠ Completar`, Tipo ARBA/SIRTAC, cantidad de retenciones, total). Las que ARCA no devuelve (CUIT inexistente, sin certificado o falla de conexión) se completan a mano. El botón **Generar .zip** (card 04) queda deshabilitado mientras falte alguna razón social; si se edita la tabla después de generar, el .zip anterior se descarta. Subir otros TXT reinicia la tabla.
+
+Genera **un .zip por tipo** (Retenciones ARBA y Retenciones SIRTAC), porque Mendez importa un concepto por archivo. Mismo CSV de 32 columnas y mismo naming que IVA/Ganancias (`generar_zip_retenciones_arca`); el .zip de SIRTAC lleva la hora +1 minuto para que no se llame igual que el de ARBA. Mapeo (`transformar_retenciones_arba_a_csv()`):
+
+- Fecha de Emisión = fecha de la retención · Tipo = `99`/`80` (importe negativo → `3`, en valor absoluto).
+- Punto de Venta = sucursal sin ceros · Número = **últimos 8 dígitos** de la constancia (el cruce de deducciones los reconoce como sufijo de la constancia completa).
+- Nro. Doc. Vendedor = CUIT del agente · Denominación = razón social de la **tabla de razones sociales** (ver abajo).
+- Importe Total = importe retenido, repetido en la columna elegida en la UI: **Importe de Percepciones de Ingresos Brutos** (col. 15, default) u **Otros Imp. Nac.** (col. 14, como IVA/Ganancias).
 
 #### 13. Consulta de CUIT (Padrón ARCA)
 
