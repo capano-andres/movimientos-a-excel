@@ -231,9 +231,71 @@ def _parse_fecha_ddmmaaaa(txt):
         return False
 
 
-def render_asiento_sueldos(up931, up_nomina):
+@st.cache_data(show_spinner=False)
+def _leer_libro_sueldos(pdf: bytes):
+    return asiento_sueldos.parsear_libro_sueldos_pdf(pdf)
+
+
+def render_libro_sueldos(ups_libro, f931, nomina, k):
+    """Card 02b: resumen(es) del Libro de Sueldos Digital → sueldos, descuentos y neto.
+    Devuelve el resumen (asiento_sueldos.resumir_libro) o None si no hay libro."""
+    if not ups_libro:
+        return None
+    st.markdown('<div class="card"><div class="card-label">02b · Libro de Sueldos Digital</div>', unsafe_allow_html=True)
+    filas, total_libros = [], 0.0
+    for up in ups_libro:
+        try:
+            lib = _leer_libro_sueldos(up.getvalue())
+        except Exception as e:
+            st.error(f"{up.name}: {e}")
+            continue
+        m = lib['meta']
+        if (m.get('cuit') and m['cuit'] != f931['cuit']) or (m.get('mes') and (m['mes'], m['anio']) != (f931['mes'], f931['anio'])):
+            st.warning(f"{up.name} es de CUIT {m.get('cuit')} · período {m.get('mes', 0):02d}/{m.get('anio')}: "
+                       f"no coincide con el F.931.")
+        total_libros += lib['total']
+        for c in lib['conceptos']:
+            tipo, renglon = asiento_sueldos.clasificar_concepto(c['concepto'], c['importe'])
+            filas.append({"Liq.": m.get('liquidacion', ''), "Código": c['codigo'], "Concepto": c['concepto'],
+                          "Importe": c['importe'], "Tipo": tipo, "Renglón": renglon})
+    if not filas:
+        st.markdown('</div>', unsafe_allow_html=True)
+        return None
+    st.caption("Revisá la clasificación de cada concepto. **Haber**: suma al sueldo bruto · **Aporte 931**: "
+               "jubilación, PAMI, ANSSAL, obra social · **Otro descuento**: se agrupa por *Renglón* en la planilla "
+               "(sindicato, seguro, ret. judicial…) · **Excluir**: no se usa (p. ej. asignaciones familiares).")
+    df = st.data_editor(
+        pd.DataFrame(filas),
+        column_config={
+            "Importe": st.column_config.NumberColumn("Importe", format="%.2f"),
+            "Tipo": st.column_config.SelectboxColumn("Tipo", options=asiento_sueldos.TIPOS_CONCEPTO, required=True),
+        },
+        disabled=["Liq.", "Código", "Concepto", "Importe"],
+        hide_index=True, use_container_width=True, key=f"sue_libro_{k}_{len(filas)}")
+    res = asiento_sueldos.resumir_libro([
+        {'concepto': r["Concepto"], 'importe': float(r["Importe"]), 'tipo': r["Tipo"],
+         'renglon': str(r["Renglón"] or '').strip() if str(r["Renglón"]) != 'None' else ''}
+        for _, r in df.iterrows()])
+    aportes_931 = round(f931['aportes_ss'] + f931['aportes_os'], 2)
+    ctrl = [("Sueldos (haberes)", _fmt_pesos(res['sueldos']), "", ""),
+            ("Aportes 931", _fmt_pesos(res['aportes_931']), _fmt_pesos(aportes_931),
+             "✓" if abs(res['aportes_931'] - aportes_931) < 0.02 else "✗"),
+            ("Otros descuentos", _fmt_pesos(sum(v for _, v in res['descuentos'])), "", ""),
+            ("Neto (sueldos a pagar)", _fmt_pesos(res['neto']), _fmt_pesos(total_libros),
+             "✓" if abs(res['neto'] - total_libros) < 0.02 else "✗")]
+    st.dataframe(pd.DataFrame(ctrl, columns=["", "Libro", "Control (931 / total del PDF)", "✓"]),
+                 hide_index=True, use_container_width=True)
+    if abs(res['aportes_931'] - aportes_931) >= 0.02:
+        st.warning("Los aportes del libro no coinciden con los del F.931: revisá qué conceptos están como «Aporte 931».")
+    st.markdown('</div>', unsafe_allow_html=True)
+    res['modelo'] = asiento_sueldos.sugerir_modelo(' '.join(str(c) for c in df["Concepto"]))
+    return res
+
+
+def render_asiento_sueldos(up931, up_nomina, ups_libro=None):
     """Herramienta 1, modo "Asiento de Sueldos (mensual)": F.931 + Nómina de ARCA
-    (PDF de Declaración en línea) → hoja del asiento mensual de sueldos."""
+    (PDF de Declaración en línea) + opcional resumen del Libro de Sueldos Digital
+    → hoja del asiento mensual de sueldos."""
     if up931 is None or up_nomina is None:
         st.info("Subí los dos PDF de ARCA (F.931 y Nómina) para continuar.")
         return
@@ -262,18 +324,26 @@ def render_asiento_sueldos(up931, up_nomina):
         st.warning("El F.931 y la Nómina no coinciden: revisá que sean de la misma empresa, período y secuencia.")
     st.markdown('</div>', unsafe_allow_html=True)
 
-    st.markdown('<div class="card"><div class="card-label">03 · Datos del libro de sueldos y del VEP (a mano)</div>', unsafe_allow_html=True)
-    st.caption("ARCA no informa estos importes: salen del libro de sueldos / recibos y del VEP. "
-               "Lo que dejes en 0 queda en 0 en la planilla.")
     k = f"{f931['cuit']}_{f931['anio']}{f931['mes']:02d}"
+    libro = render_libro_sueldos(ups_libro, f931, nomina, k)
+
+    st.markdown('<div class="card"><div class="card-label">03 · Datos que no informa ARCA (a mano)</div>', unsafe_allow_html=True)
+    st.caption("Salen del libro de sueldos / recibos y del VEP. Lo que dejes en 0 queda en 0 en la planilla."
+               + (" El sueldo y los descuentos al empleado se toman del Libro de Sueldos Digital." if libro else ""))
     manual = {}
 
     def num(label, clave):
         manual[clave] = st.number_input(label, value=0.0, step=0.01, format="%.2f", key=f"sue_{clave}_{k}")
 
-    num("Sueldos (hab c/ret + hab s/ret − hijo − asig. esc.)", 'sueldos')
-    modelo = st.selectbox("Modelo de planilla (renglones de sindicatos según el rubro)",
-                          list(asiento_sueldos.MODELOS), key=f"sue_modelo_{k}")
+    if libro:
+        manual['sueldos'] = libro['sueldos']
+    else:
+        num("Sueldos (hab c/ret + hab s/ret − hijo − asig. esc.)", 'sueldos')
+    modelos = list(asiento_sueldos.MODELOS)
+    sugerido = (libro or {}).get('modelo')
+    modelo = st.selectbox("Modelo de planilla (renglones de sindicatos según el rubro)", modelos,
+                          index=modelos.index(sugerido) if sugerido in modelos else 0,
+                          key=f"sue_modelo_{k}_{sugerido}")
     preset = asiento_sueldos.MODELOS[modelo]
     cfg_num = st.column_config.NumberColumn("Importe", format="%.2f", step=0.01)
     cfg_txt = st.column_config.TextColumn("Concepto", required=True)
@@ -290,8 +360,14 @@ def render_asiento_sueldos(up931, up_nomina):
 
     c1, c2 = st.columns(2)
     with c1:
-        manual['descuentos'] = tabla("Otros descuentos al empleado (sindicato, seguro, embargos…)",
-                                     preset['descuentos'], 'descuentos')
+        if libro:
+            manual['descuentos'] = libro['descuentos']
+            st.markdown("**Otros descuentos al empleado** (del Libro de Sueldos)")
+            st.dataframe(pd.DataFrame([(r, _fmt_pesos(v)) for r, v in libro['descuentos']],
+                                      columns=["Concepto", "Importe"]), hide_index=True, use_container_width=True)
+        else:
+            manual['descuentos'] = tabla("Otros descuentos al empleado (sindicato, seguro, embargos…)",
+                                         preset['descuentos'], 'descuentos')
     with c2:
         manual['contribuciones'] = tabla("Contribuciones fuera del 931", preset['contribuciones'], 'contrib')
     st.caption("Podés renombrar, agregar o borrar renglones; se respetan en la planilla.")
@@ -1495,6 +1571,10 @@ if herramienta == TOOL_MOVIMIENTOS:
                 up_nomina = st.file_uploader(
                     "Nómina del F.931 (PDF: Nomina_CUIT_AAAAMM_SEC.pdf, con la columna Suma Totales)",
                     type=["pdf"], key="sueldos_nomina")
+                ups_libro = st.file_uploader(
+                    "Opcional · Libro de Sueldos Digital → Registro de Novedades: resumen de liquidación (PDF). "
+                    "Trae el sueldo bruto, los descuentos y el neto. Si hubo varias liquidaciones en el mes, subilas todas.",
+                    type=["pdf"], accept_multiple_files=True, key="sueldos_libro")
                 st.markdown('</div>', unsafe_allow_html=True)
             else:
                 st.markdown('<div class="card"><div class="card-label">01 · Archivo fuente</div>', unsafe_allow_html=True)
@@ -1506,7 +1586,7 @@ if herramienta == TOOL_MOVIMIENTOS:
                 st.markdown('</div>', unsafe_allow_html=True)
 
         if asiento_sueldos_modo:
-            render_asiento_sueldos(up_f931, up_nomina)
+            render_asiento_sueldos(up_f931, up_nomina, ups_libro)
 
         # ─── Card 02b: Archivo ARCA (condicional) ──────────────────────────────────────
         df_arca = None

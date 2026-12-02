@@ -160,6 +160,96 @@ def parsear_nomina_pdf(data: bytes) -> dict:
     return {'totales': totales, 'meta': meta}
 
 
+# ─── Libro de Sueldos Digital (Registro de Novedades) ───────────────────────────
+
+TIPOS_CONCEPTO = ["Haber", "Aporte 931", "Otro descuento", "Excluir"]
+
+_RE_CONCEPTO_LSD = re.compile(r'^(\d+)\s+(.+?)\s+\$\s*(-?[\d.\s]+,\s*\d\s*\d)\s+\$')
+
+
+def parsear_libro_sueldos_pdf(data: bytes) -> dict:
+    """Lee el "Resumen de liquidación de sueldos ingresada a ARCA" (Libro de Sueldos
+    Digital → Registro de Novedades). Devuelve meta y la lista de conceptos con su
+    importe total (haberes en positivo, descuentos en negativo)."""
+    texto = _sin_acentos(_texto_pdf(data))
+    if 'LIQUIDACION DE SUELDOS INGRESADA' not in texto.upper():
+        raise ValueError("El PDF no parece el resumen de liquidación del Libro de Sueldos Digital.")
+    conceptos = []
+    for linea in texto.splitlines():
+        m = _RE_CONCEPTO_LSD.match(linea.strip())
+        if m:
+            desc = re.sub(r'\s+', ' ', re.sub(r'\s+([.,])', r'\1', m.group(2))).strip()
+            conceptos.append({'codigo': m.group(1), 'concepto': desc,
+                              'importe': _num(re.sub(r'\s+', '', m.group(3)))})
+    m = re.search(r'Importes\s*T\s*otales\s*\$\s*(-?[\d.\s]+,\s*\d\s*\d)', texto)
+    total = _num(re.sub(r'\s+', '', m.group(1))) if m else round(sum(c['importe'] for c in conceptos), 2)
+    meta = {}
+    m = re.search(r'Contribuyente:\s*(\d{11})\s*Raz.n Social:\s*(.+)', texto)
+    if m:
+        meta['cuit'] = f"{m.group(1)[:2]}-{m.group(1)[2:10]}-{m.group(1)[10]}"
+        meta['razon_social'] = m.group(2).strip()
+    m = re.search(r'Per.odo:\s*(\d{4})(\d{2})', texto)
+    if m:
+        meta['anio'], meta['mes'] = int(m.group(1)), int(m.group(2))
+    m = re.search(r'Liquidaci.n:\s*(\S+)', texto)
+    meta['liquidacion'] = m.group(1) if m else ''
+    m = re.search(r'Cantidad de trabajadores:\s*(\d+)', texto)
+    meta['trabajadores'] = int(m.group(1)) if m else 0
+    if not conceptos:
+        raise ValueError("No se encontraron conceptos en el resumen del Libro de Sueldos.")
+    return {'meta': meta, 'conceptos': conceptos, 'total': total}
+
+
+_KW_APORTE_931 = r'JUBIL|19\.?032|PAMI|INSSJP|ANSSAL|OBR?A? ?SOC|O\.? ?S\.|SALUD|^\d{6}\b'
+_KW_HABER_NEG = r'NO TRAB|N/T|AUSEN|INASIST|LICENCIA S/G|DESCUENTO DIAS'
+_KW_EXCLUIR = r'\bHIJO|ASIG\.? ?(FAM|ESC|PRENAT|MATERN)|ESCOLAR|PRENATAL|AYUDA ESC'
+_RENGLONES = [(r'SIND|DIND|CUOTA|GREMI|8\.1\.1|APORTE SOLID|CAMIONER|UOCRA|UECARA', 'Sindicato'),
+              (r'SEGURO|SEPEL|S\.? ?VIDA', 'Seguro'),
+              (r'JUDIC|EMBARG|ALIMENT', 'Ret Judicial'),
+              (r'IERIC|I\.E\.R\.I\.C', 'I.E.R.I.C'),
+              (r'ANTICIPO|ADELANTO', 'Anticipos')]
+
+
+def clasificar_concepto(concepto: str, importe: float) -> tuple:
+    """Sugerencia (tipo, renglón) para un concepto del Libro de Sueldos.
+    tipo ∈ TIPOS_CONCEPTO; renglón = cómo se agrupa en la planilla si es otro descuento."""
+    c = _sin_acentos(concepto).upper()
+    if re.search(_KW_EXCLUIR, c):
+        return 'Excluir', ''
+    if importe >= 0 or re.search(_KW_HABER_NEG, c):
+        return 'Haber', ''
+    if re.search(_KW_APORTE_931, c):
+        return 'Aporte 931', ''
+    for patron, renglon in _RENGLONES:
+        if re.search(patron, c):
+            return 'Otro descuento', renglon
+    return 'Otro descuento', concepto.title()
+
+
+def sugerir_modelo(texto_conceptos: str):
+    """Modelo de planilla (clave de MODELOS) según los conceptos del libro, o None."""
+    t = _sin_acentos(texto_conceptos).upper()
+    if re.search(r'UOCRA|UECARA|IERIC|I\.E\.R\.I\.C|CONSTRUC', t):
+        return "Construcción (UOCRA / UECARA / IERIC)"
+    if re.search(r'CHOFER|CAMION|8\.1\.1|\bKM\b', t):
+        return "Transporte (Sindicato / Seguro / Ret. Judicial)"
+    return None
+
+
+def resumir_libro(conceptos: list) -> dict:
+    """conceptos: [{'concepto', 'importe', 'tipo', 'renglon'}] (ya clasificados).
+    Devuelve sueldos (haberes), aportes 931, descuentos agrupados por renglón y neto."""
+    sueldos = round(sum(c['importe'] for c in conceptos if c['tipo'] == 'Haber'), 2)
+    aportes = round(-sum(c['importe'] for c in conceptos if c['tipo'] == 'Aporte 931'), 2)
+    grupos = {}
+    for c in conceptos:
+        if c['tipo'] == 'Otro descuento':
+            r = (c.get('renglon') or c['concepto']).strip()
+            grupos[r] = round(grupos.get(r, 0.0) - c['importe'], 2)
+    neto = round(sueldos - aportes - sum(grupos.values()), 2)
+    return {'sueldos': sueldos, 'aportes_931': aportes, 'descuentos': list(grupos.items()), 'neto': neto}
+
+
 def _n(tot: dict, *claves) -> float:
     return round(sum(tot.get(c, 0.0) for c in claves), 2)
 
