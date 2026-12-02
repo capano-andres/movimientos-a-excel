@@ -4575,7 +4575,9 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
     with col1:
         organismo = st.selectbox("Organismo:", ["ARBA", "AGIP", "IVA", "Ganancias"], index=0)
     with col2:
-        tipo_cruce_sel = st.selectbox("Tipo de Deducción:", ["Percepciones", "Retenciones"], index=0)
+        # ARBA suma "Retenciones SIRTAC": cruce aparte con el TXT CT de ARBA.
+        tipos_cruce = ["Percepciones", "Retenciones"] + (["Retenciones SIRTAC"] if organismo == "ARBA" else [])
+        tipo_cruce_sel = st.selectbox("Tipo de Deducción:", tipos_cruce, index=0)
     with col3:
         periodo_estrategia = st.selectbox("Frecuencia:", ["Mensual", "Varios Periodos"], index=0)
     st.markdown('</div>', unsafe_allow_html=True)
@@ -4583,6 +4585,10 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
     # Textos según el organismo elegido (títulos, avisos, etiquetas)
     desc_org = {"ARBA": "IIBB BS.AS.", "AGIP": "IIBB CABA", "IVA": "IVA", "Ganancias": "GANANCIAS"}[organismo]
     archivo_org = {"ARBA": "TXT", "AGIP": "CSV", "IVA": "XLS ARCA", "Ganancias": "XLS ARCA"}[organismo]
+    # Cruce SIRTAC: sólo retenciones SIRTAC del TXT CT de ARBA contra los conceptos SIRTAC de Mendez.
+    solo_sirtac = organismo == "ARBA" and tipo_cruce_sel == "Retenciones SIRTAC"
+    if solo_sirtac:
+        archivo_org = "TXT retenciones SIRTAC · …CT….txt"
 
     if organismo == "IVA":
         pass  # Funcionalidad IVA activa
@@ -4979,17 +4985,6 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
         key="cruce_arba_txt_arba"
     )
 
-    # ARBA · Retenciones: el TXT de retenciones SIRTAC (CT) se suma al cruce.
-    uploaded_arba_sirtac = None
-    if organismo == "ARBA" and tipo_cruce_sel == "Retenciones":
-        uploaded_arba_sirtac = st.file_uploader(
-            "TXT de retenciones SIRTAC de ARBA (…CT….txt) — opcional: si lo subís, "
-            "el cruce incluye las retenciones SIRTAC de Mendez",
-            type=["txt"],
-            label_visibility="visible",
-            key="cruce_arba_txt_sirtac"
-        )
-
     st.markdown('</div>', unsafe_allow_html=True)
 
     # ── Procesamiento con ambos archivos ────────────────────────────────────────────
@@ -5027,14 +5022,6 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                         if organismo == "ARBA":
                             arba_content = uploaded_arba_txt_arba.getvalue().decode("latin-1", errors="replace")
                             arba_data    = parsear_arba_iibb(arba_content, tipo_default=tipo_default_arba)
-                            if uploaded_arba_sirtac is not None:
-                                sirtac_content = uploaded_arba_sirtac.getvalue().decode("latin-1", errors="replace")
-                                sirtac_regs = [r for r in parsear_arba_iibb(sirtac_content, tipo_default="R")['retenciones']
-                                               if r.get('sirtac')]
-                                if not sirtac_regs:
-                                    st.warning(f"{uploaded_arba_sirtac.name} no tiene retenciones SIRTAC "
-                                               f"con el formato de ARBA; se ignora.")
-                                arba_data['retenciones'] = arba_data['retenciones'] + sirtac_regs
                         elif organismo == "AGIP":
                             agip_content = uploaded_arba_txt_arba.getvalue()
                             arba_data    = parsear_agip_iibb(agip_content)
@@ -5057,10 +5044,10 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                     else:
                         registros_activos = percepciones + retenciones
 
-                    # SIRTAC entra al cruce sólo en ARBA · Retenciones y si el organismo
-                    # trae retenciones SIRTAC (TXT CT, en el uploader propio o en el principal).
-                    incluir_sirtac = (organismo == "ARBA" and tipo_default_arba == "R"
-                                      and any(r.get('sirtac') for r in registros_activos))
+                    # ARBA: "Retenciones" cruza sólo las comunes y "Retenciones SIRTAC" sólo
+                    # las SIRTAC (aunque el TXT subido traiga las dos).
+                    if organismo == "ARBA" and tipo_default_arba == "R":
+                        registros_activos = [r for r in registros_activos if bool(r.get('sirtac')) == solo_sirtac]
 
                     if tipo_default_arba == "P":
                         label_tipo = "Percepciones"
@@ -5090,9 +5077,8 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                         else:
                             kw_mendez = ("BS.AS", "BSAS", "BS AS", "BUENOS AIRES")
                             excl_mendez = ("SIRCREB", "SIRTAC", "BCO", "GCIAS", "IVA", "BANCO", "BANCAR")
-                            if incluir_sirtac:
-                                label_tipo = "Retenciones + SIRTAC"
-                                excl_mendez = tuple(x for x in excl_mendez if x != "SIRTAC")
+                            if solo_sirtac:
+                                label_tipo = "Retenciones SIRTAC"
                     else:
                         label_tipo = "Percepciones + Retenciones"
                         if organismo == "AGIP":
@@ -5128,9 +5114,10 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                                 if not nombre or nombre in IVA_RATES_SET:
                                     return False
                                 nu = nombre.upper()
-                                # Retenciones SIRTAC (en Mendez no siempre dicen "RET" ni la provincia)
-                                if incluir_sirtac and "SIRTAC" in nu:
-                                    return True
+                                # Retenciones SIRTAC: cualquier concepto que diga "SIRTAC"
+                                # (en Mendez no siempre dicen "RET" ni la provincia).
+                                if solo_sirtac:
+                                    return "SIRTAC" in nu
                                 # Debe contener la keyword de tipo (PERC o RET)
                                 if tipo_reg == "P" and "PERC" not in nu:
                                     return False
@@ -6184,7 +6171,7 @@ elif herramienta == TOOL_CRUCE_DEDUCCIONES:
                         st.download_button(
                             label=f"↓  Descargar Excel de Cruce {organismo}",
                             data=output_cruce,
-                            file_name=f"{nombre_base}_Cruce{organismo}.xlsx",
+                            file_name=f"{nombre_base}_Cruce{organismo}{'SIRTAC' if solo_sirtac else ''}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             use_container_width=True,
                         )

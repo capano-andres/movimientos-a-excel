@@ -933,7 +933,7 @@ Cruza y concilia los comprobantes de retenciones/percepciones fiscales originado
 
 | Organismo | Archivo de entrada | Parser |
 |-----------|-------------------|--------|
-| **ARBA** | TXT posicional con auto-detección de formato CR; en Retenciones, además el TXT de **retenciones SIRTAC** (CT) | `parsear_arba_iibb()` |
+| **ARBA** | TXT posicional con auto-detección de formato CR; en **Retenciones SIRTAC**, el TXT de retenciones SIRTAC (CT) | `parsear_arba_iibb()` |
 | **AGIP** | CSV con columnas estándar | `parsear_agip_iibb()` |
 | **IVA** | XLS de Mis Retenciones/Percepciones ARCA | `parsear_iva_xls()` |
 | **Ganancias** | XLS de Mis Retenciones/Percepciones ARCA | `parsear_iva_xls()` (mismo parser) |
@@ -951,7 +951,7 @@ Cruza y concilia los comprobantes de retenciones/percepciones fiscales originado
 9. **Computa el Estado** por comprobante y por CUIT con un único criterio (pantalla = Excel).
 10. Genera Excel con hasta **6 hojas**.
 
-**ARBA · Retenciones + SIRTAC:** con organismo ARBA y tipo Retenciones aparece un segundo uploader opcional para el **TXT de retenciones SIRTAC** de ARBA (`…CT….txt`, 79 chars/línea). `parsear_arba_iibb()` reconoce esas líneas (prefijo `902` de 3 chars en vez de 5) con `parsear_linea_retencion_arba()` y las marca `sirtac=True`, `Tipo Comp. = SIRTAC`. Si el organismo trae alguna retención SIRTAC (subida en ese uploader o en el principal), el cruce pasa a **"Retenciones + SIRTAC"**: del lado Mendez se deja de excluir `SIRTAC` y se toma todo sub-concepto que contenga `SIRTAC` (aunque no diga `RET` ni la provincia). Sin TXT SIRTAC el cruce queda igual que antes (SIRTAC excluido). Ojo: Mendez no distingue la jurisdicción del SIRTAC, así que se suma todo lo que diga SIRTAC.
+**ARBA · Retenciones SIRTAC (cruce aparte):** con organismo ARBA, el selector *Tipo de Deducción* ofrece una tercera opción, **Retenciones SIRTAC** (sólo para ARBA). En la card 02 se sube el **TXT de retenciones SIRTAC** de ARBA (`…CT….txt`, 79 chars/línea). `parsear_arba_iibb()` reconoce esas líneas (prefijo `902` de 3 chars en vez de 5) con `parsear_linea_retencion_arba()` y las marca `sirtac=True`, `Tipo Comp. = SIRTAC`. Del lado Mendez se toma **sólo** todo sub-concepto que contenga `SIRTAC` (aunque no diga `RET` ni la provincia). El Excel sale con título "Retenciones SIRTAC" y nombre `…_CruceARBASIRTAC.xlsx`. A la inversa, **Retenciones** cruza sólo las retenciones comunes: si el TXT subido trae líneas SIRTAC se ignoran, y en Mendez `SIRTAC` sigue excluido. Ojo: Mendez no distingue la jurisdicción del SIRTAC, así que se suma todo lo que diga SIRTAC. *Cambio del 02/12/2026: antes el SIRTAC se subía en un uploader opcional dentro de Retenciones y se cruzaba junto con las comunes.*
 
 **Signos:** en Mendez las NC se invierten a negativo. En AGIP y en el XLS de IVA/Ganancias, una **Nota de Crédito informada en positivo** se pasa a negativo (`_es_nota_credito()`: tipo que empieza con "NC" o contiene "NOTA" + "CRED"; no confunde la "Factura de Crédito Electrónica MiPyME"). AGIP toma también los **montos negativos** (anulaciones); antes quedaban en $0.
 
