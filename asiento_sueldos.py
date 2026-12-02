@@ -19,6 +19,8 @@ import PyPDF2
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
+from plantilla_asiento_sueldos import PLANTILLA
+
 MESES = ["", "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO", "JULIO",
          "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"]
 
@@ -224,11 +226,36 @@ def controles(f931: dict, nomina: dict) -> list:
 
 # ─── Excel ──────────────────────────────────────────────────────────────────────
 
+def _aplicar_plantilla(ws) -> None:
+    """Formato de la hoja de ejemplo del estudio (plantilla_asiento_sueldos.py)."""
+    p = PLANTILLA
+    for ref, d in p['celdas'].items():
+        c = ws[ref]
+        c.font = Font(name='Arial', **d.get('font', {}))
+        if 'fill' in d:
+            c.fill = PatternFill('solid', fgColor=d['fill'])
+        if 'border' in d:
+            c.border = Border(**{lado: Side(style=est) for lado, est in d['border'].items()})
+        if 'fmt' in d:
+            c.number_format = d['fmt']
+        if 'align' in d:
+            c.alignment = Alignment(horizontal=d['align'])
+        if 'texto' in d:
+            c.value = d['texto']
+    for rango in p['merges']:
+        ws.merge_cells(rango)
+    for col, ancho in p['anchos'].items():
+        ws.column_dimensions[col].width = ancho
+    for fila, alto in p['altos'].items():
+        ws.row_dimensions[fila].height = alto
+
+
 def crear_excel_asiento_sueldos(f931: dict, nomina: dict, manual: dict, output) -> None:
-    """Arma la hoja mensual igual a la planilla del estudio.
+    """Arma la hoja mensual con el mismo diseño (posiciones, fuentes, colores y
+    bordes) que la planilla del estudio.
 
     manual: sueldos (bruto), claves de SINDICATOS_APORTES / SINDICATOS_CONTRIB /
-    INTERESES (importes), 'banco' (nombre de la cuenta) y 'fecha_pago' (date o None).
+    INTERESES (importes), 'banco' (nombre de la cuenta) y 'fecha_pago' (datetime o None).
     """
     r = resumen_desde_pdfs(f931, nomina)
     g = lambda k: float(manual.get(k) or 0.0)
@@ -237,162 +264,104 @@ def crear_excel_asiento_sueldos(f931: dict, nomina: dict, manual: dict, output) 
     wb = Workbook()
     ws = wb.active
     ws.title = f"{MESES[mes].capitalize()} {anio}" if mes else "Asiento Sueldos"
+    _aplicar_plantilla(ws)
 
-    MONEY = '#,##0.00;-#,##0.00;"-"'
-    bold = Font(bold=True)
-    titulo = Font(bold=True, size=12)
-    fill_hdr = PatternFill('solid', fgColor='D9E1F2')
-    fill_man = PatternFill('solid', fgColor='FFF2CC')   # celdas cargadas a mano
-    thin = Side(style='thin', color='999999')
-    caja = Border(top=thin, bottom=thin, left=thin, right=thin)
+    def put(ref, valor):
+        ws[ref].value = valor
 
-    def put(cell, value, fmt=None, font=None, fill=None):
-        c = ws[cell]
-        c.value = value
-        if fmt:
-            c.number_format = fmt
-        if font:
-            c.font = font
-        if fill:
-            c.fill = fill
-        return c
-
-    def money(cell, value, fill=None, font=None):
-        return put(cell, value, MONEY, font=font, fill=fill)
-
-    put('A1', f931.get('razon_social') or nomina.get('meta', {}).get('razon_social', ''), font=titulo)
-    put('D1', f"CUIT {f931.get('cuit', '')}")
-    put('A3', MESES[mes], font=titulo)
-    put('H3', anio, font=titulo)
+    put('B1', f931.get('razon_social') or nomina.get('meta', {}).get('razon_social', ''))
+    put('B3', MESES[mes])
+    put('I3', anio)
 
     # Salario familiar
-    put('A5', 'SALARIO FAMILIAR', font=bold)
-    put('C5', 'Asig. x Hijo', font=bold)
-    put('A6', 'Asig.Fliares'); money('B6', r['asig_fliares']); money('C6', r['asig_pagadas'])
-    put('A7', 'F.N.E.');       money('B7', r['fne'])
-    put('A8', 'TOTAL', font=bold); money('B8', '=B6+B7', font=bold); money('C8', '=C6+C7', font=bold)
+    put('C6', r['asig_fliares']); put('D6', r['asig_pagadas'])
+    put('C7', r['fne']);          put('D7', 0)
+    put('C8', '=C6+C7');          put('D8', '=D6+D7')
 
-    # Aportes / Contribuciones
-    put('A10', 'APORTES', font=bold); put('F10', 'CONTRIBUCIONES', font=bold)
-    for c, v in (('A11', 'CARGA SOCIAL'), ('B11', 'LIBRO'), ('C11', 931), ('D11', 'DIFERENCIA'), ('G11', 931)):
-        put(c, v, font=bold, fill=fill_hdr)
-    filas_ap = [
-        ('Jubilacion', r['ap_jubilacion'], 'Jubilacion', r['co_jubilacion']),
-        ('Ley 19.032', r['ap_ley19032'], 'Ley 19.032', r['co_ley19032']),
-        ('Obra Social', r['ap_os'], 'Obra Social', r['co_os']),
-        ('Anssal', r['ap_anssal'], 'Anssal', r['co_anssal']),
-    ]
-    for i, (la, va, lc, vc) in enumerate(filas_ap):
+    # Aportes (Libro / 931 / Diferencia) y Contribuciones (931)
+    aportes = [r['ap_jubilacion'], r['ap_ley19032'], r['ap_os'], r['ap_anssal']]
+    contrib = [r['co_jubilacion'], r['co_ley19032'], r['co_os'], r['co_anssal']]
+    for i in range(4):
         f = 12 + i
-        put(f'A{f}', la); money(f'B{f}', manual.get(f'libro_{i}', va), fill=fill_man); money(f'C{f}', va)
-        money(f'D{f}', f'=C{f}-B{f}')
-        put(f'F{f}', lc); money(f'G{f}', vc)
-    otros_contrib = [(407, 'Fondo de Desempleo', None), (406, 'R.N.I.C.', None), (412, 'Fodeco', None),
-                     (409, 'Seg. Vida Obligatorio', f931['scvo']), (None, 'A.R.T.', f931['lrt'])]
-    for i, ((clave, etq), (cod, lc, vc)) in enumerate(zip(SINDICATOS_APORTES, otros_contrib)):
+        put(f'C{f}', manual.get(f'libro_{i}', aportes[i]))
+        put(f'D{f}', aportes[i])
+        put(f'E{f}', f'=D{f}-C{f}')
+        put(f'H{f}', contrib[i])
+    for i, (clave, _) in enumerate(SINDICATOS_APORTES):
         f = 16 + i
-        put(f'A{f}', etq); money(f'B{f}', g(clave), fill=fill_man)
-        money(f'D{f}', f'=C{f}-B{f}')
-        if cod:
-            put(f'E{f}', cod)
-        put(f'F{f}', lc)
-        if vc is not None:
-            money(f'G{f}', vc)
-    money('B21', '=SUM(B12:B20)', font=bold); money('C21', '=SUM(C12:C20)', font=bold)
-    money('D21', '=SUM(D12:D20)', font=bold)
-    put('F21', 'TOTAL 931', font=bold); money('G21', '=SUM(G12:G20)+C21+B8', font=bold)
-    put('F22', 'Retenciones'); money('G22', f931['ret_aplicadas_ss'] + f931['ret_aplicadas_os'])
-    put('F23', 'TOTAL FINAL', font=bold); money('G23', '=G21-G22', font=bold)
-    money('H23', '=G23-C55')   # diferencia contra lo que se paga = detracción
+        put(f'C{f}', g(clave))
+        put(f'E{f}', f'=D{f}-C{f}')
+    for f, cod in ((16, 407), (17, 406), (18, 412), (19, 409)):
+        put(f'F{f}', cod)
+    put('H19', f931['scvo'])
+    put('H20', f931['lrt'])
+    put('C21', '=SUM(C12:C20)'); put('D21', '=SUM(D12:D20)'); put('E21', '=SUM(E12:E20)')
+    put('H21', '=SUM(H12:H20)+D21+C8')                         # TOTAL 931
+    put('H22', f931['ret_aplicadas_ss'] + f931['ret_aplicadas_os'])
+    put('H23', '=H21-H22')                                     # TOTAL FINAL
+    put('I23', '=H23-C55')                                     # contra lo pagado = detracción
 
-    put('A24', 'Total 931'); money('B24', '=G21')
-    put('A25', 'Asientos');  money('B25', '=SUM(B46:B51)+G58')
-    put('A26', 'DIFERENCIA', font=bold); money('B26', '=B24-B25', font=bold)
+    put('C24', '=H21')
+    put('C25', '=SUM(C46:C51)+H58')
+    put('C26', '=C24-C25')
 
     # Devengamiento de sueldos
-    put('A28', 'DEVENGAMIENTOS DE SUELDOS', font=bold)
-    put('F28', 'DEVENGAMIENTOS CARGAS SOCIALES', font=bold)
-    put('A29', 'ASIENTO', font=bold); put('B29', 'hab c/ ret +habs/ret-hijo-asig esc')
-    put('F29', 'ASIENTO', font=bold)
-    put('A30', 'Sueldos'); money('B30', g('sueldos'), fill=fill_man)
-    put('A31', 'Aporte Seg. Social (301)'); money('C31', '=C12+C13+C15')
-    put('A32', 'Aporte Obra Social (302)'); money('C32', '=C14')
-    for i, (_, etq) in enumerate(SINDICATOS_APORTES):
-        f = 33 + i
-        put(f'A{f}', etq); money(f'C{f}', f'=B{16 + i}')
-    put('A38', 'Sueldos a pagar'); money('C38', '=B30-SUM(C31:C37)')
-    put('D38', 'CONTROL')
-    put('A39', 'TOTALES', font=bold); money('B39', '=B30', font=bold)
-    money('C39', '=SUM(C31:C38)', font=bold); money('D39', '=B39-C39', font=bold)
+    put('C30', g('sueldos'))
+    put('D31', '=D12+D13+D15')
+    put('D32', '=D14')
+    for i in range(len(SINDICATOS_APORTES)):
+        put(f'D{33 + i}', f'=C{16 + i}')
+    put('D38', '=C30-SUM(D31:D37)')
+    put('C39', '=C30'); put('D39', '=SUM(D31:D38)'); put('E39', '=C39-D39')
 
-    # Devengamiento de cargas sociales
-    put('F30', 'Cargas Sociales'); money('G30', '=H38')
-    cs = [('Contrib. Seg. Social (351)', f931['contrib_ss']),
-          ('Contrib. Obra Social (352)', f931['contrib_os']),
-          ('Ley Riesgo de Trab.  (312)', f931['lrt']),
-          ('Seg. Vida Obligatorio (28)', f931['scvo'])]
-    for i, (etq, v) in enumerate(cs):
-        put(f'F{31 + i}', etq); money(f'H{31 + i}', v)
-    for i, (clave, etq) in enumerate(SINDICATOS_CONTRIB):
-        put(f'F{35 + i}', etq); money(f'H{35 + i}', g(clave), fill=fill_man)
-    put('F38', 'TOTALES', font=bold); money('G38', '=G30', font=bold); money('H38', '=SUM(H31:H37)', font=bold)
+    # Devengamiento de cargas sociales (351 = b1 total; la detracción va aparte)
+    put('H30', '=I38')
+    put('I31', f931['contrib_ss']); put('J31', f931['subtotal_contrib_ss']); put('K31', '=J31-I31')
+    put('I32', f931['contrib_os']); put('J32', f931['subtotal_contrib_os']); put('K32', '=J32-I32')
+    put('I33', f931['lrt'])
+    put('I34', f931['scvo'])
+    for i, (clave, _) in enumerate(SINDICATOS_CONTRIB):
+        put(f'I{35 + i}', g(clave))
+    put('H38', '=H30'); put('I38', '=SUM(I31:I37)')
+    for ref, fmt in (('J31', '#,##0.00'), ('J32', '#,##0.00'), ('K31', '#,##0.00'), ('K32', '#,##0.00')):
+        ws[ref].number_format = fmt
+        ws[ref].font = Font(name='Arial', size=10)
 
     # Intereses por pago tardío
-    put('F41', 'INTERESES POR PAGO TARDIO', font=bold)
-    for i, (clave, cod, etq) in enumerate(INTERESES):
-        f = 42 + i
-        put(f'E{f}', cod); put(f'F{f}', etq); money(f'G{f}', g(clave), fill=fill_man)
-    put('F47', 'TOTAL INTERESES', font=bold); money('G47', '=SUM(G42:G46)', font=bold)
+    for i, (clave, cod, _) in enumerate(INTERESES):
+        put(f'F{42 + i}', cod)
+        put(f'H{42 + i}', g(clave))
+    put('H47', '=SUM(H42:H46)')
 
     # Pago DDJJ SUSS
-    put('A43', f'PAGO DDJJ SUSS {mes:02d}/{anio}', font=bold)
-    put('A44', 'Fecha de Pago')
+    put('B43', f'PAGO DDJJ SUSS {mes:02d}/{anio}')
     if manual.get('fecha_pago'):
-        put('B44', manual['fecha_pago'], fmt='DD/MM/YYYY', fill=fill_man)
-    put('C44', 'DEUDA POR')
-    put('A45', 'ASIENTO', font=bold); put('C45', 'FALTA DE PAGO')
-    pago = [('Aporte Seg. Social (301)', f931['aportes_ss_pagar']),
-            ('Aporte Obra Social (302)', f931['aportes_os_pagar']),
-            ('Contrib. Seg. Social (351)', f931['subtotal_contrib_ss']),
-            ('Contrib. Obra Social (352)', f931['subtotal_contrib_os']),
-            ('Ley Riesgo de Trab.  (312)', f931['lrt']),
-            ('Seg. Vida Obligatorio (28)', f931['scvo'])]
-    for i, (etq, v) in enumerate(pago):
-        f = 46 + i
-        put(f'A{f}', etq); money(f'B{f}', v); money(f'C{f}', 0)
+        put('C44', manual['fecha_pago'])
+    pago = [f931['aportes_ss_pagar'], f931['aportes_os_pagar'], f931['subtotal_contrib_ss'],
+            f931['subtotal_contrib_os'], f931['lrt'], f931['scvo']]
+    for i, v in enumerate(pago):
+        put(f'C{46 + i}', v)
+        put(f'D{46 + i}', 0)
     saldo = round(f931['retenciones_periodo'] - f931['ret_aplicadas_ss'] - f931['ret_aplicadas_os'], 2)
-    put('A52', 'Saldo a Favor SUSS'); money('B52', max(saldo, 0.0))
-    put('A53', 'Intereses'); money('B53', '=G47')
-    put('A54', 'a Retenc.Suss'); money('C54', f931['retenciones_periodo'])
-    put('A55', f"a {manual.get('banco') or 'Banco'}")
-    money('C55', f931['total_ingresa'])
-    put('A56', 'a Int. a Pagar'); money('C56', '=G47')
-    put('A57', 'a Saldo a favor Suss'); money('C57', max(-saldo, 0.0))
-    put('A58', 'a SUSS a Pagar'); money('C58', 0)
-    put('A59', 'TOTALES', font=bold); money('B59', '=SUM(B46:B53)', font=bold)
-    money('C59', '=SUM(C54:C58)', font=bold)
-    put('A60', 'Control 931', font=bold); money('B60', '=G23-C55', font=bold)
+    put('C52', max(saldo, 0.0))
+    put('C53', '=H47')
+    put('C54', f931['retenciones_periodo'])
+    put('B55', f"a {manual.get('banco') or 'Banco'}")
+    put('C55', f931['total_ingresa'])
+    put('C56', '=H47')
+    put('C57', 0)
+    if saldo < 0:   # se usaron retenciones de períodos anteriores
+        put('B58', 'a Saldo a favor Suss')
+        put('C58', -saldo)
+        for ref in ('B58', 'C58'):
+            ws[ref].font = Font(name='Arial', size=10)
+        ws['C58'].number_format = ws['C57'].number_format
+    put('C59', '=H23-C55')                                     # Control 931
 
-    # Intereses a pagar / SUSS a pagar / detracción
-    put('E49', 'ASIENTO', font=bold)
-    put('E50', 'INTERESES A PAGAR'); money('G50', '=G47')
-    put('E51', 'FECHA - VEP PAGO')
-    put('E53', 'ASIENTO', font=bold)
-    put('E54', 'SUSS A PAGAR'); money('G54', 0)
-    put('E57', 'ASIENTO', font=bold)
-    put('E58', 'Detraccion'); put('F58', 'Contrib. Seg. Social (351)'); money('G58', f931['detraccion'])
-    put('E59', 'Art. 23');    put('F59', 'a Cargas sociales');          money('G59', f931['detraccion'])
-    put('E60', 'Ley 27.541')
-
-    put('A62', 'Celdas en amarillo: datos cargados a mano (libro de sueldos / VEP). '
-               'El resto sale del F.931 y de la Nómina de ARCA.')
-    ws['A62'].font = Font(italic=True, color='666666')
-
-    for col, w in zip('ABCDEFGH', (30, 18, 16, 14, 18, 30, 18, 16)):
-        ws.column_dimensions[col].width = w
-    for row in ws.iter_rows(min_row=10, max_row=60):
-        for c in row:
-            if c.value is not None and c.column <= 8:
-                c.alignment = Alignment(vertical='center')
+    # Intereses a pagar / SUSS a pagar / Detracción
+    put('H50', '=H47')
+    put('H54', 0)
+    put('H58', f931['detraccion'])
+    put('H59', f931['detraccion'])
 
     wb.save(output)

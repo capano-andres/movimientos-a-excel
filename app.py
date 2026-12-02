@@ -254,7 +254,7 @@ def render_asiento_sueldos(up931, up_nomina):
 
     st.markdown('<div class="card"><div class="card-label">03 · Datos del libro de sueldos y del VEP (a mano)</div>', unsafe_allow_html=True)
     st.caption("ARCA no informa estos importes: salen del libro de sueldos / recibos y del VEP. "
-               "Lo que dejes en 0 queda en 0 en la planilla (celdas en amarillo).")
+               "Lo que dejes en 0 queda en 0 en la planilla.")
     k = f"{f931['cuit']}_{f931['anio']}{f931['mes']:02d}"
     manual = {}
 
