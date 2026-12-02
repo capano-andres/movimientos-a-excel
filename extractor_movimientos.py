@@ -2292,20 +2292,19 @@ def _ultimo_dia_mes(anio: int, mes: int) -> int:
 def crear_excel_asiento_anual(transacciones_con_mes: list[dict],
                                transacciones_sin_mes: list[dict],
                                meta: dict, output_path) -> dict:
-    """Genera un .xlsx con una hoja `Asiento {Mes}` por cada mes presente.
+    """Genera un .xlsx con una hoja `Asiento {Mes} {Año}` por cada mes presente,
+    en orden cronológico: un ejercicio 08/2025-07/2026 va de Agosto 2025 a Julio 2026.
 
+    Agrupa por (año, mes): el mismo mes de dos años distintos va en hojas separadas.
     Si `transacciones_sin_mes` no esta vacio, agrega una hoja `Sin Asignar`
     con el detalle de las transacciones que no cruzaron contra el XLS Mendez.
-    Devuelve un dict con estadisticas: {'meses': [1..12 presentes], 'sin_asignar': N}.
+    Devuelve un dict con estadisticas: {'meses': [(año, mes), ...], 'sin_asignar': N}.
     """
     es_ventas = 'VENTA' in (meta.get('tipo_reporte') or '').upper()
 
-    por_mes: dict[int, list[dict]] = {}
-    anio_dominante: dict[int, int] = {}
+    por_mes: dict[tuple[int, int], list[dict]] = {}
     for t in transacciones_con_mes:
-        m = int(t['Mes'])
-        por_mes.setdefault(m, []).append(t)
-        anio_dominante[m] = int(t.get('Anio') or 0)
+        por_mes.setdefault((int(t.get('Anio') or 0), int(t['Mes'])), []).append(t)
 
     meses_ordenados = sorted(por_mes.keys())
 
@@ -2334,8 +2333,7 @@ def crear_excel_asiento_anual(transacciones_con_mes: list[dict],
         'center_align': center_align,
     }
 
-    for mes in meses_ordenados:
-        anio = anio_dominante.get(mes) or 0
+    for anio, mes in meses_ordenados:
         ultimo = _ultimo_dia_mes(anio, mes) if anio else 31
         periodo_mes = (
             f"Desde el 01/{mes:02d}/{anio} hasta el {ultimo:02d}/{mes:02d}/{anio}"
@@ -2344,12 +2342,12 @@ def crear_excel_asiento_anual(transacciones_con_mes: list[dict],
         meta_mes = dict(meta)
         meta_mes['periodo'] = periodo_mes
 
-        filas, iva_col_order, other_cols, _ = _construir_filas_consolidado(por_mes[mes], meta_mes)
+        filas, iva_col_order, other_cols, _ = _construir_filas_consolidado(por_mes[(anio, mes)], meta_mes)
         if not filas:
             continue
         df_mes = pd.DataFrame(filas)
 
-        nombre_hoja = f"Asiento {_NOMBRES_MES[mes]}"
+        nombre_hoja = f"Asiento {_NOMBRES_MES[mes]}" + (f" {anio}" if anio else "")
         ws = wb.create_sheet(nombre_hoja)
         _escribir_hoja_asiento_contable(ws, df_mes, meta_mes, es_ventas, estilos, iva_col_order, other_cols)
 

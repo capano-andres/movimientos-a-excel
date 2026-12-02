@@ -522,6 +522,8 @@ Por eso se guardan **todas** las filas del XLS de cada clave y, si hay más de u
 
 Si el CUIT del TXT está vacío o corrupto, se busca sin CUIT y sólo se asigna si todas las filas encontradas son del mismo mes; si no, va a la hoja **Sin Asignar**.
 
+**Hojas (`crear_excel_asiento_anual()`):** una por **(año, mes)**, llamada `Asiento {Mes} {Año}` y en **orden cronológico**, o sea en el orden del ejercicio: uno de 08/2025-07/2026 va de `Asiento Agosto 2025` a `Asiento Julio 2026`. Antes se agrupaba sólo por mes y se ordenaba de enero a diciembre, así que en un ejercicio partido julio 2026 quedaba antes que agosto 2025, y si el TXT traía el mismo mes de dos años (ej. un comprobante de julio 2025 en un ejercicio que termina en julio 2026) los mezclaba en una sola hoja con el año del último.
+
 ##### 9-11. Hojas de cruce ARCA
 
 Cuando se activa `cruce_arca=True`:
