@@ -3529,11 +3529,15 @@ def _citi_desc_tipo(cod) -> str:
         return str(cod)
 
 
-# Tipos "letra A" para los que NO traemos datos del contribuyente: se anonimizan
-# (DocCod=99, DocNro=99999999, Denom='') antes de consolidar, así todas las A del
-# mismo día/PV/tipo colapsan en una sola fila — como ocurre con B/Z a CF.
-# Aplica sólo al flujo Mendez (no compatible con presentación AFIP CITI Ventas).
-CITI_TIPOS_A_ANONIMIZAR = {1, 2, 3, 201, 202, 203}
+# Tipos "letra A": NO se resumen por día. Cada comprobante va en su propia línea
+# con el CUIT y la denominación reales del cliente (facturas, notas de débito y de
+# crédito A, recibos/notas de venta A, otros A, liquidaciones A, tique factura A y
+# FCE MiPyME A). Las B (y el resto) siguen consolidándose tipo Ticket Z.
+#   1 FC A · 2 ND A · 3 NC A · 4 Recibo A · 5 Nota de venta al contado A
+#   27 Liq. Única Comercial Impositiva A · 34 Cbtes. A RG 1415 Anexo I ap. A inc. f
+#   39 Otros cbtes. A RG 1415 · 60 Cta. de venta y líquido producto A · 63 Liquidación A
+#   81 Tique factura A · 201/202/203 FCE MiPyME A (factura / ND / NC)
+CITI_TIPOS_A_POR_COMPROBANTE = {1, 2, 3, 4, 5, 27, 34, 39, 60, 63, 81, 201, 202, 203}
 
 
 CITI_ALIC_CODIGOS = {
@@ -3691,26 +3695,23 @@ def consolidar_ventas_citi(df_norm: pd.DataFrame) -> pd.DataFrame:
     Agrupa por (Fecha, PV, Tipo, DocCod, Doc) — consolidación tipo Ticket Z.
     Tickets a CF (DocCod=99, Doc=99999999) se acumulan en una línea por día/PV/tipo.
 
-    Letra A estándar (Tipos 1/2/3 + MiPyME 201/202/203) se anonimiza antes del
-    groupby — DocCod=99, Doc=99999999, Denom='' — para que también colapse en
-    una línea por día/PV/tipo (sólo para importar a Mendez, no para AFIP).
+    Letra A (CITI_TIPOS_A_POR_COMPROBANTE: facturas, ND y NC A, etc.) NO se
+    resume: cada comprobante queda en su propia línea con el CUIT y la
+    denominación reales del cliente.
     """
     if df_norm.empty:
         return df_norm.copy()
 
     df = df_norm.copy()
 
-    # Anonimizar A-letra para forzar la consolidación tipo Ticket Z
-    mask_a = df['tipo'].isin(CITI_TIPOS_A_ANONIMIZAR)
-    if mask_a.any():
-        df.loc[mask_a, 'doc_cod'] = 99
-        df.loc[mask_a, 'doc_nro'] = '99999999'
-        df.loc[mask_a, 'denom'] = ''
-
     # Cantidad de comprobantes contemplada en cada fila original (rangos pre-consolidados):
     df['_cant_fila'] = (df['numero_hasta'] - df['numero'] + 1).clip(lower=1)
 
-    grupos = df.groupby(['fecha', 'pv', 'tipo', 'doc_cod', 'doc_nro'], dropna=False, sort=True)
+    # Letra A: el número de comprobante entra en la clave → un grupo por comprobante.
+    # Para el resto la clave es 0 y se consolidan por día como siempre.
+    df['_cbte'] = df['numero'].where(df['tipo'].isin(CITI_TIPOS_A_POR_COMPROBANTE), 0)
+
+    grupos = df.groupby(['fecha', 'pv', 'tipo', 'doc_cod', 'doc_nro', '_cbte'], dropna=False, sort=True)
 
     sum_cols = [
         'importe_total', 'no_gravado', 'exento', 'perc_iva', 'perc_iibb',
@@ -3721,7 +3722,7 @@ def consolidar_ventas_citi(df_norm: pd.DataFrame) -> pd.DataFrame:
     ]
 
     rows_out = []
-    for (fecha, pv, tipo, doc_cod, doc_nro), g in grupos:
+    for (fecha, pv, tipo, doc_cod, doc_nro, _cbte), g in grupos:
         row = {
             'fecha': fecha,
             'pv': int(pv),

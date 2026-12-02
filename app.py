@@ -6590,7 +6590,7 @@ elif herramienta == TOOL_VENTAS_CITI:
                 with st.spinner("Normalizando montos y fechas..."):
                     df_norm = normalizar_csv_ventas_arca(df_arca)
 
-                with st.spinner("Consolidando tipo Ticket Z por (Fecha, PV, Tipo, Comprador)..."):
+                with st.spinner("Consolidando B por día (las A van una por comprobante)..."):
                     df_cons = consolidar_ventas_citi(df_norm)
 
                 if df_cons.empty:

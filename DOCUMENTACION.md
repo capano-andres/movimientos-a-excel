@@ -1144,14 +1144,11 @@ Históricamente este flujo se hacía con un Excel macro manual (`Armado CITI Ven
 
 **Consolidación tipo Ticket Z:**
 
-La clave de agrupación `(Fecha, PV, Tipo, DocCod, Doc)` produce el comportamiento deseado, con un pre-paso de **anonimización para letra A**:
+La clave de agrupación es `(Fecha, PV, Tipo, DocCod, Doc, Cbte)`, donde `Cbte` es el número de comprobante **sólo para letra A** y `0` para el resto:
 
-- **Tickets B/Z (DocCod=99, Doc=99999999)** — todas las filas del día con el mismo PV+Tipo se acumulan en una línea con su rango Desde-Hasta. Caso típico: tipo 83 (Tique) con 100+ comprobantes por día se reduce a 1 fila.
-- **Facturas A estándar (Tipos 1/2/3) y A MiPyME (Tipos 201/202/203)** — antes del groupby se reescribe `DocCod=99`, `Doc=99999999`, `Denom=''` (constante `CITI_TIPOS_A_ANONIMIZAR` en [extractor_movimientos.py](extractor_movimientos.py)), forzando la misma consolidación que B/Z: una sola línea por (día, PV, tipo). El TXT VENTAS llevará `99 / 00000000000099999999` y 30 espacios en Denominación.
-- **Resto de tipos A** (4, 5, 27, 34, 39, 51, 63, 81): siguen splitteándose por CUIT como antes.
-
-> [!WARNING]
-> **Este flujo es sólo para Mendez**. La anonimización de A con `DocCod=99` rompe la compatibilidad con la presentación AFIP CITI Ventas (RG 3685), donde A debe llevar `DocCod=80` + CUIT válido. Si se necesita el archivo para AFIP, no usar esta herramienta.
+- **Letra B / tickets (DocCod=99, Doc=99999999)** — todas las filas del día con el mismo PV+Tipo se acumulan en una línea con su rango Desde-Hasta (resumen diario). Aplica igual a facturas B (6) y notas de crédito B (8). Caso típico: tipo 83 (Tique) con 100+ comprobantes por día se reduce a 1 fila. Las B emitidas a un CUIT (DocCod=80) se agrupan por día **y por cliente**.
+- **Letra A** (constante `CITI_TIPOS_A_POR_COMPROBANTE` en [extractor_movimientos.py](extractor_movimientos.py): 1, 2, 3, 4, 5, 27, 34, 39, 60, 63, 81, 201, 202, 203) — **sin resumen**: un movimiento por comprobante (facturas, ND y NC A), con el `DocCod=80`, CUIT y denominación reales del cliente. *Cambio del 02/12/2026: antes las A 1/2/3/201/202/203 se anonimizaban (DocCod=99) y se resumían por día.*
+- **Resto de tipos** (p. ej. M 51/52/53): consolidación por día y cliente, como las B.
 
 **Layout VENTAS.txt — REGINFO_CV_VENTAS_CBTE (266 chars):**
 
