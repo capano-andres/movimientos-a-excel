@@ -162,9 +162,24 @@ COL_ARBA_IIBB = "Percepciones de Ingresos Brutos"
 COL_ARBA_NAC = "Otros Imp. Nac. (como IVA/Ganancias)"
 
 
-def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
-    """Herramienta 12, opción ARBA: TXT de retenciones de ARBA (CR) y de retenciones
-    SIRTAC (CT) → un .zip Portal IVA por cada tipo, para importar en Mendez/Addisyc."""
+def mostrar_alta_proveedores(agentes, base_prov):
+    """Avisa qué agentes de retención ({cuit_11: nombre}) no están en la base de
+    Addisyc. Devuelve la lista de CUIT nuevos."""
+    nuevos = sorted(ck for ck in agentes if ck not in base_prov)
+    if nuevos:
+        st.info(
+            f"**{len(nuevos)} proveedores para dar de alta en Addisyc** antes de importar "
+            f"(se suman a la base al generar el .zip):\n\n"
+            + "\n".join(f"- {ck[:2]}-{ck[2:10]}-{ck[10]} · {agentes[ck] or 'sin nombre'}" for ck in nuevos)
+        )
+    else:
+        st.success(f"✓ Los {len(agentes)} agentes de retención ya están cargados en Addisyc")
+    return nuevos
+
+
+def render_base_proveedores():
+    """Expander de la base de proveedores de Addisyc (común a IVA, Ganancias y ARBA).
+    Devuelve el set de CUIT cargados."""
     base_prov, aviso_base = cargar_base_cuits()
     en_github = repo_github_proveedores() is not None
 
@@ -186,7 +201,12 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
             st.warning("No hay token de GitHub en los Secrets: "
                        + (diagnostico_secrets_github() or "revisá la sección [github].")
                        + " Mientras tanto, los CUIT que se agreguen se pierden cuando la app se reinicia.")
+    return base_prov
 
+
+def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe, base_prov):
+    """Herramienta 12, opción ARBA: TXT de retenciones de ARBA (CR) y de retenciones
+    SIRTAC (CT) → un .zip Portal IVA por cada tipo, para importar en Mendez/Addisyc."""
     st.markdown('<div class="card"><div class="card-label">02 · TXT de ARBA (retenciones y/o SIRTAC)</div>', unsafe_allow_html=True)
     st.caption(
         "Subí los TXT descargados de ARBA: el de **retenciones** (…CR….txt) y/o el de "
@@ -289,13 +309,7 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
         for c, rz in zip(editada['CUIT'], editada['Razón social'])
     }
     faltan = [c for c, rz in zip(editada['CUIT'], editada['Razón social']) if not str(rz or '').strip()]
-    nuevos = [f"{c} · {rz}" for c, rz, en in zip(editada['CUIT'], editada['Razón social'], editada['En Addisyc'])
-              if en == '⚠ Nuevo']
-    if nuevos:
-        st.info(f"**{len(nuevos)} proveedores para dar de alta en Addisyc** (se suman a la base al generar el .zip):\n\n"
-                + "\n".join(f"- {n}" for n in nuevos))
-    else:
-        st.success("✓ Todos los CUIT ya están cargados en Addisyc")
+    mostrar_alta_proveedores(razones, base_prov)
     if faltan:
         st.warning(f"Faltan {len(faltan)} razones sociales: " + ", ".join(faltan))
     else:
@@ -6974,8 +6988,10 @@ elif herramienta == TOOL_RETENCIONES:
         )
     st.markdown('</div>', unsafe_allow_html=True)
 
+    base_prov = render_base_proveedores()
+
     if tipo_ret == RET_ARBA:
-        render_importacion_retenciones_arba(tipo_cbte_pos, 'nac' if col_imp_lbl == COL_ARBA_NAC else 'iibb')
+        render_importacion_retenciones_arba(tipo_cbte_pos, 'nac' if col_imp_lbl == COL_ARBA_NAC else 'iibb', base_prov)
         st.stop()
 
     st.markdown(f'<div class="card"><div class="card-label">02 · Archivo {tipo_ret} (.xls / .xlsx)</div>', unsafe_allow_html=True)
@@ -6989,12 +7005,30 @@ elif herramienta == TOOL_RETENCIONES:
     st.markdown('</div>', unsafe_allow_html=True)
 
     if uploaded_ret:
-        st.markdown('<div class="card"><div class="card-label">03 · Generar .zip Portal IVA</div>', unsafe_allow_html=True)
+        # ── 03 · Agentes de retención que faltan dar de alta en Addisyc ──────────
+        df_ret, agentes_ret = None, {}
+        try:
+            df_ret = parsear_arca_retenciones_xls(uploaded_ret.getvalue())
+            for c, rz in zip(df_ret['CUIT Agente Ret./Perc.'], df_ret['Denominación o Razón Social']):
+                ck = re.sub(r'\D', '', re.sub(r'\.0$', '', str(c).strip()))
+                if len(ck) == 11:
+                    agentes_ret.setdefault(ck, '' if pd.isna(rz) else str(rz).strip())
+        except ValueError as ve:
+            st.error(f"Error de validación: {ve}")
+        except Exception as e:
+            st.error(f"Error al leer el XLS: {e}")
+        if agentes_ret:
+            st.markdown('<div class="card"><div class="card-label">03 · Proveedores en Addisyc</div>', unsafe_allow_html=True)
+            mostrar_alta_proveedores(agentes_ret, base_prov)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+    if uploaded_ret and df_ret is not None:
+        st.markdown('<div class="card"><div class="card-label">04 · Generar .zip Portal IVA</div>', unsafe_allow_html=True)
 
         if st.button("⬡  Generar .zip"):
             try:
                 with st.spinner(f"Procesando retenciones de {tipo_ret}..."):
-                    df = parsear_arca_retenciones_xls(uploaded_ret.getvalue())
+                    df = df_ret
                     csv_text, periodo = transformar_retenciones_a_csv_arca(df, tipo_cbte_pos)
                     zip_bytes, zip_name = generar_zip_retenciones_arca(csv_text, periodo)
                     st.session_state['ret_zip_bytes'] = zip_bytes
@@ -7002,6 +7036,17 @@ elif herramienta == TOOL_RETENCIONES:
                     st.session_state['ret_count'] = len(df)
                     st.session_state['ret_periodo'] = periodo
                     st.session_state['ret_tipo_generado'] = tipo_ret
+
+                # Los agentes nuevos se dan por cargados en Addisyc: se suman a la base.
+                try:
+                    n_alta, error_base, en_gh = agregar_a_base(agentes_ret.keys(), f"retenciones {tipo_ret}")
+                    if error_base:
+                        st.warning(f"No se pudieron guardar los CUIT nuevos en GitHub: {error_base}")
+                    elif n_alta:
+                        st.success(f"✓ {n_alta} proveedores nuevos agregados a la base de Addisyc"
+                                   + (" (guardado en GitHub)" if en_gh else ""))
+                except Exception as e:
+                    st.warning(f"No se pudo actualizar la base de proveedores: {e}")
 
                 st.success("✓ .zip generado correctamente")
                 st.markdown(
@@ -7023,7 +7068,7 @@ elif herramienta == TOOL_RETENCIONES:
         st.markdown('</div>', unsafe_allow_html=True)
 
         if 'ret_zip_bytes' in st.session_state:
-            st.markdown('<div class="card"><div class="card-label">04 · Descargar</div>', unsafe_allow_html=True)
+            st.markdown('<div class="card"><div class="card-label">05 · Descargar</div>', unsafe_allow_html=True)
             tipo_dl = st.session_state.get('ret_tipo_generado', tipo_ret)
             st.download_button(
                 label=f"↓  .zip Retenciones {tipo_dl} ({st.session_state['ret_periodo']})",
@@ -7034,7 +7079,7 @@ elif herramienta == TOOL_RETENCIONES:
                 key="dl_ret",
             )
             st.markdown('</div>', unsafe_allow_html=True)
-    else:
+    elif not uploaded_ret:
         st.markdown(f"""
         <div style="
             text-align: center;

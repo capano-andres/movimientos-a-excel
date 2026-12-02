@@ -1326,12 +1326,14 @@ Desglose: PV=`20` y Nro=`26079026` salen del slicing del **Número Certificado**
 2026-03-31;3;20;26079027;80;30502874353;"ACEITERA GENERAL DEHEZA S.A.";1000,50;"PES";1,00;;;;1000,50;;;;;;;;;;;;;;;;;;
 ```
 
-**UI (4 cards):**
+**UI (5 cards):**
 
 - **Card 01** — Tipo de retención y de comprobante: radio horizontal `IVA` / `Ganancias` + radio horizontal `99` / `80` (`Tipo de Comprobante` para importes positivos, default `99`). Al cambiar cualquiera de los dos se limpia cualquier resultado previo de `st.session_state` (comparando contra `ret_last_tipo` y `ret_last_tipo_cbte`) para evitar que un .zip viejo aparezca para descarga después de un cambio de selección.
 - **Card 02** — Uploader: `st.file_uploader(type=["xls", "xlsx"])` con `key=f"ret_xls_{tipo.lower()}"` (clave dinámica por tipo, así Streamlit no mezcla estados al togglear).
-- **Card 03** — Botón `⬡ Generar .zip`: parsea + transforma (pasando el tipo de comprobante elegido) + empaqueta en un solo flujo. Persiste `ret_zip_bytes`, `ret_zip_name`, `ret_count`, `ret_periodo`, `ret_tipo_generado` en session_state. Muestra `stats-row` con cantidad de retenciones procesadas + período detectado + tipo de comprobante usado.
-- **Card 04** — Descarga: `st.download_button` con label `↓ .zip Retenciones {tipo} ({periodo})` y `file_name` = el zip_name del Portal IVA. Aparece sólo cuando hay un `.zip` listo en session_state.
+- **Base de proveedores de Addisyc** (expander, común a IVA, Ganancias y ARBA; `render_base_proveedores()`): ver "Base de proveedores de Addisyc" en la opción ARBA, más abajo.
+- **Card 03 · Proveedores en Addisyc** — al subir el XLS se lee enseguida y `mostrar_alta_proveedores()` lista los **CUIT Agente Ret./Perc.** que no están en la base (con la Denominación del XLS), para darlos de alta en Addisyc antes de importar; si están todos, muestra ✓.
+- **Card 04** — Botón `⬡ Generar .zip`: parsea + transforma (pasando el tipo de comprobante elegido) + empaqueta en un solo flujo. Persiste `ret_zip_bytes`, `ret_zip_name`, `ret_count`, `ret_periodo`, `ret_tipo_generado` en session_state. Muestra `stats-row` con cantidad de retenciones procesadas + período detectado + tipo de comprobante usado. Al generar, los agentes nuevos se **suman a la base** (`agregar_a_base()`, commit en GitHub), igual que en ARBA.
+- **Card 05** — Descarga: `st.download_button` con label `↓ .zip Retenciones {tipo} ({periodo})` y `file_name` = el zip_name del Portal IVA. Aparece sólo cuando hay un `.zip` listo en session_state.
 
 > [!NOTE]
 > **Nombre del .zip incluye `compras` aunque sean retenciones**: respeta el patrón nominal del Portal IVA (`comprobantes_periodo_..._compras_...`) porque el sistema Mendez importa las retenciones por la misma vía que los comprobantes de compras. No es un bug — es el diseño esperado.
