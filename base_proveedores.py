@@ -6,10 +6,11 @@ proveedores de Addisyc. Sirve para mostrar, antes de importar retenciones, qué
 agentes de retención falta dar de alta.
 
 El archivo vive en el repositorio de GitHub: Streamlit Cloud lo trae en cada
-reinicio. Cuando la app agrega CUIT (al generar un .zip o al cargar el Listado de
-Proveedores de Mendez) los graba en el disco y, si hay token configurado, los
-commitea directo en GitHub con la API de contenidos, así no se pierden al
-reiniciar. Sin módulos de Streamlit: la app maneja secrets, caché y mensajes.
+reinicio. La carga inicial salió del PDF "Listado de Proveedores" de Mendez
+(02/12/2026); después sólo crece cuando la app agrega los CUIT nuevos al generar un
+.zip: con token configurado los commitea directo en GitHub con la API de
+contenidos, así no se pierden al reiniciar. Sin módulos de Streamlit: la app
+maneja secrets, caché y mensajes.
 """
 import base64
 import re

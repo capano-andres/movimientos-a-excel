@@ -24,7 +24,7 @@ def _patched_sheet_init(self, *args, **kwargs):
     self.utter_max_rows = 1048576
 _xlrd_sheet.Sheet.__init__ = _patched_sheet_init
 
-from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc, parsear_retenciones_arba_txt, transformar_retenciones_arba_a_csv, parsear_linea_retencion_arba, parsear_listado_proveedores_pdf
+from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc, parsear_retenciones_arba_txt, transformar_retenciones_arba_a_csv, parsear_linea_retencion_arba
 from base_proveedores import RepoGitHub, GitHubError, cargar_local, guardar_local, normalizar_cuits
 from datetime import datetime, timedelta
 
@@ -95,6 +95,28 @@ def repo_github_proveedores():
         return None
 
 
+def diagnostico_secrets_github():
+    """Por qué no hay token de GitHub, sin mostrar valores (sólo nombres de secciones/claves)."""
+    try:
+        claves = list(st.secrets.keys())
+    except Exception as e:
+        return f"no se pudieron leer los Secrets ({type(e).__name__})."
+    if "github" not in claves:
+        donde = next((k for k in claves if hasattr(st.secrets[k], "keys") and "token" in st.secrets[k]), None)
+        if "token" in claves:
+            return ("hay un `token` suelto, fuera de la sección: falta la línea `[github]` arriba de "
+                    "`token` y `repo`.")
+        if donde:
+            return (f"el `token` quedó adentro de la sección `[{donde}]`: agregá la línea `[github]` "
+                    "arriba de `token` y `repo`.")
+        return f"no hay sección `[github]` (secciones encontradas: {', '.join(claves) or 'ninguna'})."
+    cfg = st.secrets["github"]
+    faltan = [k for k in ("token", "repo") if k not in cfg]
+    if faltan:
+        return f"en `[github]` falta: {', '.join(faltan)} (claves encontradas: {', '.join(cfg.keys())})."
+    return None
+
+
 @st.cache_data(ttl=600, show_spinner=False)
 def _cuits_en_github():
     return repo_github_proveedores().leer()[0]
@@ -161,24 +183,9 @@ def render_importacion_retenciones_arba(tipo_cbte_pos, columna_importe):
         if en_github:
             st.success("Se guarda directo en GitHub: no se pierde cuando la app se reinicia.")
         else:
-            st.warning("Falta el token de GitHub en los Secrets ([github] con token y repo): "
-                       "los CUIT que se agreguen se pierden cuando la app se reinicia.")
-        listado_pdf = st.file_uploader("Actualizar con el Listado de Proveedores de Mendez (.pdf)",
-                                       type=["pdf"], key="prov_listado_pdf")
-        if listado_pdf is not None and st.button("Cargar listado en la base", key="prov_listado_btn"):
-            try:
-                with st.spinner("Leyendo el listado de proveedores..."):
-                    cuits_listado = parsear_listado_proveedores_pdf(listado_pdf.getvalue()).keys()
-                    n, error, _ = agregar_a_base(cuits_listado, "Listado de Proveedores de Mendez")
-                if error:
-                    st.error(f"No se pudo guardar en GitHub: {error}")
-                else:
-                    st.success(f"Listado leído: {_fmt_miles(len(cuits_listado))} CUITs, "
-                               f"{_fmt_miles(n)} nuevos agregados a la base.")
-                    st.session_state.pop('ret_arba_tabla', None)
-                    st.session_state.pop('ret_arba_editor', None)
-            except Exception as e:
-                st.error(f"No se pudo leer el listado: {e}")
+            st.warning("No hay token de GitHub en los Secrets: "
+                       + (diagnostico_secrets_github() or "revisá la sección [github].")
+                       + " Mientras tanto, los CUIT que se agreguen se pierden cuando la app se reinicia.")
 
     st.markdown('<div class="card"><div class="card-label">02 · TXT de ARBA (retenciones y/o SIRTAC)</div>', unsafe_allow_html=True)
     st.caption(

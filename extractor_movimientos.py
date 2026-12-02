@@ -4408,65 +4408,6 @@ def parsear_linea_retencion_arba(linea: str):
     }
 
 
-# ─── Listado de Proveedores de Mendez (PDF) ──────────────────────────────────────
-#
-# Se usa para cargar la base de CUIT de proveedores de Addisyc (base_proveedores.py).
-
-# Glifos no ASCII del PDF "Listado de Proveedores" de Mendez. El PDF no trae tabla
-# de caracteres (ToUnicode): los glifos 3-97 son ASCII + 29 (orden estándar de
-# TrueType); el resto se mapeó a mano mirando el contexto.
-_GLIFOS_PDF_MENDEZ = {
-    100: 'Ç', 101: 'É', 102: 'Ñ', 104: 'Ü', 120: 'ñ', 131: '°', 157: 'ª', 158: 'º',
-    300: 'Ú', 302: 'Ó', 303: 'Ú', 320: "'", 343: 'Á', 354: 'Á', 357: 'Ñ', 367: 'Ü',
-    370: 'Í', 652: 'Ó',
-}
-# Renglón del listado (ancho fijo): código, razón social (29 chars), dirección,
-# provincia, teléfono, condición de IVA (1 letra) y CUIT al final.
-#   "1 MENDEZ CLAUDIO OSCAR           RIVADAVIA 1014   Buenos Aires   4736-0143  I  20-16290256-4"
-_RENGLON_PROVEEDOR_RE = re.compile(r'^\s*(\d+) (.{1,29}).*?(?:\s([A-Z]))?\s+(\d{2}-\d{8}-\d)\s*$')
-
-
-def parsear_listado_proveedores_pdf(data: bytes) -> dict:
-    """Lee el PDF "LISTADO DE PROVEEDORES" del Sistema de IVA de Mendez.
-
-    No usa librerías de PDF: descomprime los streams (FlateDecode) y lee los
-    operadores de texto `Tm [...] TJ`. Cada renglón del listado es un grupo de
-    textos con la misma coordenada Y: código, razón social, …, condición de IVA
-    (1 letra) y CUIT. Devuelve {cuit_11: {"razon_social", "condicion", "codigo"}}.
-    Lanza ValueError si no encuentra proveedores.
-    """
-    import zlib
-    if not data.startswith(b'%PDF'):
-        raise ValueError("El archivo no es un PDF.")
-    proveedores = {}
-    for raw in re.findall(rb'stream\r?\n(.*?)\r?\nendstream', data, re.S):
-        try:
-            contenido = zlib.decompress(raw)
-        except zlib.error:
-            continue
-        if b'TJ' not in contenido or b'BT' not in contenido:
-            continue
-        renglones = {}
-        for m in re.finditer(rb'(-?[\d.]+) (-?[\d.]+) Tm\s*\[(.*?)\]\s*TJ', contenido, re.S):
-            texto = ''.join(
-                chr(g + 29) if 3 <= g <= 97 else _GLIFOS_PDF_MENDEZ.get(g, '?')
-                for g in (int(h, 16) for h in re.findall(rb'<([0-9A-Fa-f]{4})>', m.group(3)))
-            ).strip()
-            if texto:
-                renglones.setdefault(round(float(m.group(2)), 1), []).append((float(m.group(1)), texto))
-        for items in renglones.values():
-            m = _RENGLON_PROVEEDOR_RE.match(' '.join(t for _, t in sorted(items)))
-            if m:
-                proveedores[m.group(4).replace('-', '')] = {
-                    'razon_social': m.group(2).strip(),
-                    'condicion': m.group(3) or '',
-                    'codigo': int(m.group(1)),
-                }
-    if not proveedores:
-        raise ValueError("No se encontraron proveedores: ¿es el PDF del Listado de Proveedores de Mendez?")
-    return proveedores
-
-
 def parsear_retenciones_arba_txt(content: str) -> list:
     """Parsea un TXT de retenciones de ARBA (CR o SIRTAC). Ignora líneas que no
     tienen el formato. Lanza ValueError si no reconoce ninguna."""
