@@ -57,7 +57,6 @@ graph TD
         B --> H3["3. SIFERE TXT"]
         B --> H4["4. ARBA TXT"]
         B --> H5["5. Liquidaciones PDF → Excel"]
-        B --> H6["6. Deducciones XLS limpio"]
         B --> H7["7. Cruce Concepto TXT+XLS"]
         B --> H8["8. Papeles CM05"]
         B --> H9["9. Cruce Deducciones TXT"]
@@ -634,15 +633,17 @@ La aplicación tiene un tema oscuro personalizado ("dark mode premium") con vari
 
 [app.py:L416-L693](file:///c:/Users/capan/Desktop/Trabajo/movimientos-a-excel/app.py#L416-L693)
 
+> El selector de herramientas muestra las opciones **en orden alfabético** (sin distinguir mayúsculas ni acentos); la que aparece elegida al abrir la app sigue siendo "Listado por fecha TXT Mendez a Excel limpio".
+
 **La herramienta principal.** Flujo:
 1. Sube archivo `.txt` o `.prn`
-2. Elige modo: Solo Movimientos / Con Auxiliar / Con Resúmenes / Cruce ARCA / Cruce ARCA (Anual) / Asiento Contable
+2. Elige modo: Solo Movimientos / Con Resúmenes / Cruce ARCA / Cruce ARCA (Anual) / Asiento Contable
 3. Si es cruce ARCA (mensual o anual): sube `.zip` de ARCA
 4. Parsea → genera Excel → descarga
 
 **Modos de exportación:**
 - **Solo Movimientos**: Solo la hoja principal con una fila por comprobante
-- **Con Auxiliar**: Agrega columna con fórmula de concatenación para cruce manual
+- ~~Con Auxiliar~~: **quitada de la UI el 02/12/2026** (no se usaba). `crear_excel(con_auxiliar=...)` se conserva porque el cruce ARCA arma su propia columna Auxiliar.
 - **Con Resúmenes**: Agrega 6 hojas de resúmenes con fórmulas interactivas
 - **Cruce ARCA**: Genera hojas SISTEMA/ARCA con VLOOKUP + diferencias **y, además del Excel, ofrece un segundo botón de descarga `↓ Descargar .zip de Faltantes (N comprobantes)`** que reempaqueta sólo las filas de ARCA que no aparecen en SISTEMA en un `.zip` **byte-equivalente** al original (mismo encoding `latin-1`, mismo separator, mismo nombre de CSV interno, mismas columnas crudas) — apto para alimentar la herramienta 10 (Importación Compras) o re-importar al sistema Mendez/Portal IVA sin retoques. Si no hay faltantes, el botón no aparece.
 - **Cruce ARCA (Anual)**: idéntico al Cruce ARCA (misma salida: hojas SISTEMA/ARCA/DE MAS/FALTANTES + `.zip` de Faltantes) pero consume el `.zip` **anual** que se baja de *Mis Comprobantes → Consulta → Recibidos*, cuyo CSV tiene **otro esquema** (ver tabla abajo). El modo lo normaliza al mismo `df_arca` interno antes de cruzar, así que reutiliza `crear_excel(cruce_arca=True)` y `construir_sistema_aux_set()` sin cambios.
@@ -880,21 +881,9 @@ TOTAL           = SUM(IVA + PercIB + SIRTAC + AFIP)   ← excluye NETO 21 (es ba
 
 Las diferencias de centavos en PDF #1 y #2 son rounding entre filas (IVA y Perc.IB se compensan: la suma `IVA + Perc.IB` siempre cuadra exacto). PDFs sin Constancia RG 796 (poco probable) usan formula directa para Perc.IB y AFIP queda en 0.
 
-#### 6. Limpieza Excel Deducciones IVA/Ganancias
+#### 6. ~~Limpieza Excel Deducciones IVA/Ganancias~~ (eliminada)
 
-[app.py:L1684-L1939](file:///c:/Users/capan/Desktop/Trabajo/movimientos-a-excel/app.py#L1684-L1939)
-
-Limpia y estiliza archivos Excel descargados de **Mis Retenciones/Percepciones** de ARCA.
-
-**Proceso:**
-1. Lee el XLS de ARCA
-2. Detecta tipo (IVA, Ganancias o SIRE)
-3. Elimina columnas redundantes (Impuesto, Régimen numérico)
-4. Renombra columnas con nombres más cortos
-5. Formatea CUIT como XX-XXXXXXXX-X
-6. Ordena por fecha ascendente
-7. Separa en hojas **Retenciones** y **Percepciones**
-8. Aplica estilo **dorado/ámbar** (diferente al azul y verde de otras herramientas)
+Se quitó de la app el 02/12/2026 porque no se usaba. El código sigue en el historial de git (commit anterior a "Selector de herramientas en orden alfabético").
 
 #### 7. Excel Mendez + TXT Mendez (Cruce Concepto)
 
@@ -1342,7 +1331,7 @@ Desglose: PV=`20` y Nro=`26079026` salen del slicing del **Número Certificado**
 
 **Reutiliza:**
 
-- `pd.read_excel()` con el patch global de `xlrd.utter_max_rows` ([app.py:14-22](app.py#L14-L22)) — mismo flujo de lectura XLS de la herramienta 6 (Limpieza Excel Deducciones).
+- `pd.read_excel()` con el patch global de `xlrd.utter_max_rows` ([app.py:14-22](app.py#L14-L22)) — mismo flujo de lectura XLS que usaba la herramienta 6 (Limpieza Excel Deducciones, ya eliminada).
 - Patrón de empaquetado ZIP en memoria (`zipfile.ZipFile(BytesIO, 'w')`) — herramientas 4, 10, 11.
 - Patrón de `st.session_state` para persistir bytes de descarga entre re-runs — mismo patrón de la herramienta 11 (CITI Ventas) y la 2 (modo Edición .zip).
 - Sistema de cards `.card / .card-label / .stats-row / .stat-chip` del CSS global ([app.py:64-477](app.py#L64-L477)).
