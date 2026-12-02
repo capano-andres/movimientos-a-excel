@@ -6822,13 +6822,18 @@ elif herramienta == TOOL_RETENCIONES:
         horizontal=True,
         key="ret_tipo",
     )
-    tipo_cbte_pos = st.radio(
-        "Tipo de Comprobante (importes positivos):",
-        options=["99", "80"],
-        horizontal=True,
-        key="ret_tipo_cbte",
-        help="Los importes negativos se emiten siempre como Nota de Crédito (tipo 3).",
-    )
+    if tipo_ret == RET_ARBA:
+        # ARBA: siempre 99 (otros comprobantes, sin letra). Con 80 Addisyc lo toma como letra A.
+        tipo_cbte_pos = "99"
+        st.caption("Tipo de Comprobante: **99** (sin letra). Los importes negativos van como Nota de Crédito (tipo 3).")
+    else:
+        tipo_cbte_pos = st.radio(
+            "Tipo de Comprobante (importes positivos):",
+            options=["99", "80"],
+            horizontal=True,
+            key="ret_tipo_cbte",
+            help="Los importes negativos se emiten siempre como Nota de Crédito (tipo 3).",
+        )
     # Si cambia el tipo de retención o el tipo de comprobante, limpiar resultados
     # previos para no mostrar descargas viejas.
     if (st.session_state.get('ret_last_tipo') != tipo_ret

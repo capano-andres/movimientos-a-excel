@@ -1356,7 +1356,7 @@ Importa a Mendez/Addisyc las retenciones de IIBB que ARBA informa al contribuyen
 
 Genera **un .zip por tipo** (Retenciones ARBA y Retenciones SIRTAC), porque Mendez importa un concepto por archivo. Mismo CSV de 32 columnas y mismo naming que IVA/Ganancias (`generar_zip_retenciones_arca`); el .zip de SIRTAC lleva la hora +1 minuto para que no se llame igual que el de ARBA. Mapeo (`transformar_retenciones_arba_a_csv()`):
 
-- Fecha de Emisión = fecha de la retención · Tipo = `99`/`80` (importe negativo → `3`, en valor absoluto).
+- Fecha de Emisión = fecha de la retención · Tipo = siempre `99` (otros comprobantes, **sin letra**; en ARBA no se ofrece el `80` porque Addisyc lo toma como letra A) — importe negativo → `3`, en valor absoluto. La condición frente al IVA no viaja en el CSV: Addisyc la toma del proveedor cargado para ese CUIT (si no existe queda "Proveedor 0" / Consumidor Final), por eso conviene dar de alta los CUIT de la tabla de razones sociales antes de importar.
 - Punto de Venta = sucursal sin ceros · Número = **últimos 8 dígitos** de la constancia (el cruce de deducciones los reconoce como sufijo de la constancia completa).
 - Nro. Doc. Vendedor = CUIT del agente · Denominación = razón social de la **tabla de razones sociales** (ver abajo).
 - Importe Total = importe retenido, repetido en la columna elegida en la UI: **Importe de Percepciones de Ingresos Brutos** (col. 15, default) u **Otros Imp. Nac.** (col. 14, como IVA/Ganancias).
