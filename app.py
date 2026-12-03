@@ -26,6 +26,7 @@ def _patched_sheet_init(self, *args, **kwargs):
 _xlrd_sheet.Sheet.__init__ = _patched_sheet_init
 
 from extractor_movimientos import parsear_archivo, crear_excel, crear_excel_consolidado_simple, generar_sifere_txt, generar_sifere_retenciones_txt, generar_percepciones_arba, generar_arba_desde_excel, generar_retenciones_arba, generar_retenciones_arba_desde_excel, construir_sistema_aux_set, CONCEPTOS_MAP, normalizar_csv_ventas_arca, consolidar_ventas_citi, generar_citi_ventas_lineas, generar_citi_alicuotas_lineas, crear_excel_ventas_citi, parsear_arca_retenciones_xls, transformar_retenciones_a_csv_arca, generar_zip_retenciones_arca, asignar_mes_por_xls_mendez, crear_excel_asiento_anual, cargar_base_apoc, guardar_base_apoc, descargar_base_apoc, parsear_retenciones_arba_txt, transformar_retenciones_arba_a_csv, parsear_linea_retencion_arba
+from extractor_movimientos import crear_plantilla_retenciones_arba, crear_plantilla_percepciones_arba
 import asiento_sueldos
 from base_proveedores import RepoGitHub, GitHubError, cargar_local, guardar_local, normalizar_cuits
 from datetime import datetime, timedelta
@@ -3782,28 +3783,52 @@ elif herramienta == TOOL_ARBA:
     with st.expander("ℹ️ ¿Cómo debe estar estructurado el Excel?"):
         if "Retenciones" in tipo_presentacion_arba:
             st.markdown("""
-            Para la importación de **Retenciones** (diseño A-122R), el archivo debe contener estas columnas (el orden no importa):
-            - **Transacción Agente**: (o "Transaccion", "ID") Identificador interno (máx. 20 dígitos).
-            - **CUIT**: CUIT del contribuyente retenido (con o sin guiones).
+            Para la importación de **Retenciones** (diseño A-122R), el archivo debe contener estas columnas (el orden no importa,
+            con o sin tildes; se lee la primera hoja y se saltean los renglones sin CUIT o sin fecha, como el TOTAL):
             - **Fecha**: Fecha de la retención (ej: `DD/MM/YYYY` o `YYYY-MM-DD`).
-            - **Sucursal**: (o "PV", "Suc") Punto de venta.
-            - **Base Imponible**: (o "Neto", "Base") Monto imponible sobre el que se retiene.
-            - **Alicuota**: (o "Tasa") Porcentaje de retención (ej: `3.00`).
-            - **Importe Retención**: Monto efectivamente retenido.
+            - **Nro. comprobante**: (o "Transacción", "ID") Número de la retención. Si es corto (hasta 7 dígitos) se arma
+              período + comprobante (ej: 1431 → `00000020261110001431`); si es largo se usa tal cual (máx. 20 dígitos).
+            - **CUIT retenido**: (o "CUIT") CUIT del contribuyente retenido (con o sin guiones).
+            - **Alícuota**: (o "Tasa") En porcentaje (`0.90`) o en decimal (`0.009`).
+            - **Base imponible**: (o "Neto", "Base") Monto imponible sobre el que se retiene.
+            - **Retención**: (o "Importe") Monto retenido (se usa para confirmar la alícuota).
+            - **Sucursal**: (opcional, o "PV", "Suc") Si no está, se usa `00001`.
             """)
         else:
             st.markdown("""
-            Si vas a cargar un Excel proporcionado por tu cliente para convertirlo al TXT de ARBA, el sistema buscará las siguientes columnas (el orden no importa):
-            - **CUIT**: CUIT del contribuyente percibido/retenido (con o sin guiones).
-            - **Fecha**: Fecha de la operación (ej: `DD/MM/YYYY` o `YYYY-MM-DD`).
-            - **Tipo Comprobante**: (o "Tipo") Ej: `F`, `FC`, `NC`, `C`.
-            - **Letra**: Letra del comprobante (ej: `A`, `B`).
-            - **Sucursal**: (o "PV") Punto de venta.
-            - **Nro Comprobante**: (o "Numero") Número del comprobante.
-            - **Base Imponible**: (o "Neto") Monto base sobre el que se aplicó la alícuota.
-            - **Alicuota**: (o "Tasa") Porcentaje aplicado (ej: `3.00`).
-            - **Importe**: Monto percibido o retenido.
+            Si vas a cargar un Excel para convertirlo al TXT de ARBA, el sistema buscará las siguientes columnas (el orden no importa,
+            con o sin tildes; se lee la primera hoja y se saltean los renglones sin CUIT o sin fecha, como el TOTAL):
+            - **Fecha percepción**: (o "Fecha") ej: `DD/MM/YYYY` o `YYYY-MM-DD`. Tiene que ser del período declarado.
+            - **Fecha emisión**: Sólo método Percibido (P7). Fecha de la factura; si falta, se usa la de percepción.
+            - **Tipo comprobante**: (o "Tipo") `FC`/`F` factura, `NC`/`C` nota de crédito, `ND`/`D` nota de débito, `RC`/`R` recibo,
+              `NV`/`V` nota de venta, `FCE`/`E`, `NCE`/`H`, `NDE`/`I` (electrónicos de crédito MiPyME).
+            - **Letra**: Letra del comprobante (ej: `A`, `B`). Si falta, `A`.
+            - **Punto de venta**: (o "Sucursal", "PV").
+            - **Nro. comprobante**: (o "Número") Número del comprobante.
+            - **CUIT**: CUIT del cliente percibido (con o sin guiones).
+            - **Base imponible**: (o "Neto") Monto base sobre el que se aplicó la alícuota.
+            - **Alícuota**: (o "Tasa") En porcentaje (`1.50`) o en decimal (`0.015`).
+            - **Percepción**: (o "Importe") Monto percibido.
+
+            Las notas de crédito (`NC` y `NCE`) se informan con montos negativos: si en el Excel están en positivo, la app les pone el signo.
+
+            **Método** (diseño ARBA desde 03/2026): **Devengado (D7)** es mensual, 71 caracteres por renglón;
+            **Percibido (P7)** es mensual o quincenal, 81 caracteres (agrega la fecha de emisión).
             """)
+
+    if "Retenciones" in tipo_presentacion_arba:
+        _plantilla_label, _plantilla_data, _plantilla_nombre = (
+            "Retenciones", crear_plantilla_retenciones_arba, "Plantilla_retenciones_ARBA.xlsx")
+    else:
+        _plantilla_label, _plantilla_data, _plantilla_nombre = (
+            "Percepciones", crear_plantilla_percepciones_arba, "Plantilla_percepciones_ARBA.xlsx")
+    st.download_button(
+        label=f"↓  Descargar plantilla de {_plantilla_label} (Excel)",
+        data=_plantilla_data(),
+        file_name=_plantilla_nombre,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"arba_plantilla_{_plantilla_label.lower()}",
+    )
 
     texto_uploader = "Subí tu Excel de Retenciones (.xls, .xlsx)" if "Retenciones" in tipo_presentacion_arba else "Subí tu archivo de ventas (.txt) o tu Excel de deducciones (.xls, .xlsx)"
     tipos_uploader = ["xls", "xlsx"] if "Retenciones" in tipo_presentacion_arba else ["txt", "prn", "xls", "xlsx"]
@@ -3851,6 +3876,15 @@ elif herramienta == TOOL_ARBA:
                 actividad_arba = st.text_input("Cod. Actividad", placeholder="Ej: 68", key="arba_act")
             with col_l:
                 lote_arba = st.text_input("Nro Lote", value="00001", key="arba_lote")
+        else:
+            metodo_perc_arba = st.radio(
+                "Método (actividad 7)",
+                ["Devengado (D7) — mensual, 71 caracteres",
+                 "Percibido (P7) — mensual o quincenal, 81 caracteres (con fecha de emisión)"],
+                index=0,
+                key="arba_metodo_perc",
+                help="Diseño de registro ARBA vigente desde 03/2026. Percibido agrega la fecha de emisión del comprobante.",
+            )
 
         st.markdown('</div>', unsafe_allow_html=True)
 
@@ -3878,13 +3912,21 @@ elif herramienta == TOOL_ARBA:
                             st.error("Para Retenciones, el Código de Actividad y el Número de Lote no pueden estar vacíos.")
                             st.stop()
 
+                        es_percibido = (not es_retencion) and metodo_perc_arba.startswith("Percibido")
+                        if not es_retencion and not es_percibido and quincena_arba.split(" ")[0] != "0":
+                            st.error("El método **Devengado (D7)** es mensual: elegí la quincena **0 (Mensual)**, "
+                                     "o cambiá el método a **Percibido (P7)** para presentar por quincena.")
+                            st.stop()
+
                         if ext in ['.xls', '.xlsx']:
                             df_in = pd.read_excel(io.BytesIO(uploaded_arba.getvalue()))
                             if es_retencion:
-                                txt_arba = generar_retenciones_arba_desde_excel(df_in)
+                                periodo_ret = f"{anio_p}{mes_p}{quincena_arba.split(' ')[0]}"  # AAAAMMQ
+                                txt_arba = generar_retenciones_arba_desde_excel(df_in, periodo=periodo_ret)
+                                n_lineas = len(txt_arba.splitlines())
                             else:
-                                txt_arba = generar_arba_desde_excel(df_in)
-                            n_lineas = len(df_in)
+                                txt_arba = generar_arba_desde_excel(df_in, percibido=es_percibido)
+                                n_lineas = len(txt_arba.splitlines())
                         else:
                             if es_retencion:
                                 st.error("Las Retenciones de ARBA solo pueden generarse a partir de un archivo Excel con las columnas requeridas.")
@@ -3895,7 +3937,7 @@ elif herramienta == TOOL_ARBA:
                             movimientos, metadata = parsear_archivo(content=content_str)
                             metadata['periodo'] = f"Desde el 01/{mes_p}/{anio_p} hasta el 28/{mes_p}/{anio_p}"
                             
-                            txt_arba, _ = generar_percepciones_arba(movimientos, metadata)
+                            txt_arba, _ = generar_percepciones_arba(movimientos, metadata, percibido=es_percibido)
                             n_lineas = len(txt_arba.splitlines())
 
                     if not txt_arba.strip():
@@ -3920,7 +3962,7 @@ elif herramienta == TOOL_ARBA:
                             lote_fmt = str(lote_arba).zfill(5)[:5]
                             nombre_txt = f"ER-{cuit_limpio}-{periodo_file}-{actividad_arba.strip()}-LOTE{lote_fmt}.txt"
                         else:
-                            tipo_letra_perc = "D7" if q_val == "0" else "P7"
+                            tipo_letra_perc = "P7" if es_percibido else "D7"
                             nombre_txt = f"AR-{cuit_limpio}-{periodo_file}-{tipo_letra_perc}-LOTE1.txt"
 
                         txt_bytes = txt_arba.encode("latin-1", errors="replace")
@@ -3932,7 +3974,7 @@ elif herramienta == TOOL_ARBA:
                         # ─── Nombres de salida (con/sin Hash) ───
                         if es_retencion:
                             # Según indicaciones, retenciones va sin hash MD5
-                            nombre_zip = f"ER-{cuit_limpio}-{periodo_file}-{actividad_arba.strip()}-LOTE{lote_fmt}.ZIP"
+                            nombre_zip = f"ER-{cuit_limpio}-{periodo_file}-{actividad_arba.strip()}-LOTE{lote_fmt}.zip"
                         else:
                             hash_md5 = hashlib.md5(zip_bytes).hexdigest().upper()
                             nombre_zip = f"AR-{cuit_limpio}-{periodo_file}-{tipo_letra_perc}-LOTE1_{hash_md5}.ZIP"

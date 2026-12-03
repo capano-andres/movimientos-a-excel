@@ -2964,10 +2964,12 @@ def generar_sifere_retenciones_txt(transacciones: list[dict], meta: dict) -> str
     return "\n".join(lineas_txt)
 
 
-def generar_percepciones_arba(transacciones: list[dict], meta: dict) -> tuple[str, pd.DataFrame]:
+def generar_percepciones_arba(transacciones: list[dict], meta: dict, percibido: bool = False) -> tuple[str, pd.DataFrame]:
     """Genera un archivo TXT con formato ARBA para percepciones IIBB de ventas, y un DataFrame equivalente.
-    Cada línea (71 chars): CUIT(13) + Fecha(10) + TipoComp(1) + Letra(1) + PV(5)
-    + NroComp(8) + BaseImponible(14) + Alicuota(5) + ImportePerc(13) + LetraFija(1)
+    Devengado (D7), cada línea (71 chars): CUIT(13) + Fecha(10) + TipoComp(1) + Letra(1) + PV(5)
+    + NroComp(8) + BaseImponible(14) + Alicuota(5) + ImportePerc(13) + TipoOperacion(1)
+    Percibido (P7, diseño ARBA desde 03/2026), 81 chars: igual pero con FechaEmision(10) antes del TipoOperacion.
+    El listado de Mendez sólo trae la fecha del comprobante: se usa como fecha de percepción y de emisión.
     """
     # ── Mapeo tipo comprobante del sistema → código ARBA (1 char) ──
     TIPO_COMP_ARBA = {
@@ -3139,7 +3141,8 @@ def generar_percepciones_arba(transacciones: list[dict], meta: dict) -> tuple[st
             f"{base_formateada}"          # pos 39-52: Base imponible (14)
             f"{alic_formateada}"          # pos 53-57: Alícuota (5)
             f"{perc_formateada}"          # pos 58-70: Importe percepción (13)
-            f"A"                          # pos 71:    Tipo Operación (Alta) (1)
+            f"{fecha_completa if percibido else ''}"  # P7: pos 71-80 Fecha emisión (10)
+            f"A"                          # pos 71 (D7) / 81 (P7): Tipo Operación (Alta) (1)
         )
         lineas_txt.append(linea)
 
@@ -3154,6 +3157,7 @@ def generar_percepciones_arba(transacciones: list[dict], meta: dict) -> tuple[st
             'Base Imponible': -base_abs if es_nc else base_abs,
             'Alicuota': alicuota,
             'Importe Percepción': -perc_abs if es_nc else perc_abs,
+            **({'Fecha Emisión': fecha_completa} if percibido else {}),
             'Tipo Operación': 'A'
         })
 
@@ -3161,29 +3165,108 @@ def generar_percepciones_arba(transacciones: list[dict], meta: dict) -> tuple[st
     return "\n".join(lineas_txt), df
 
 
-def generar_arba_desde_excel(df: pd.DataFrame) -> str:
-    """Convierte un DataFrame con formato pre-establecido de nuevo al TXT posicional ARBA de 71 chars."""
+def _normalizar_encabezado(texto) -> str:
+    """'Alícuota (%)' → 'alicuota'; 'Nro. comprobante' → 'nro comprobante' (sin tildes, signos ni mayúsculas)."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode("ascii").lower()
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", t).split())
+
+
+def _buscador_columnas(df: pd.DataFrame):
+    """Devuelve buscar(exactos, contiene=()) → nombre real de la columna o None.
+    Primero por nombre exacto (normalizado), después por palabra/texto contenido.
+    Una columna ya asignada no se vuelve a usar (ej. 'Tipo comprobante' no es 'Nro. comprobante')."""
+    columnas = [(_normalizar_encabezado(c), c) for c in df.columns]
+    usadas = set()
+
+    def buscar(exactos, contiene=()):
+        for nombre in exactos:
+            for n, c in columnas:
+                if c not in usadas and n == nombre:
+                    usadas.add(c)
+                    return c
+        for clave in contiene:
+            for n, c in columnas:
+                if c not in usadas and (clave in n.split() or clave in n):
+                    usadas.add(c)
+                    return c
+        return None
+    return buscar
+
+
+def _es_renglon_de_datos(cuit, fecha) -> bool:
+    """False para renglones TOTAL o vacíos: sin CUIT o sin fecha válida."""
+    return bool(str(cuit).strip()) and not pd.isna(pd.to_datetime(fecha, dayfirst=True, errors="coerce"))
+
+
+# Tipo de comprobante (texto del Excel) → código ARBA de percepciones (1 letra)
+_TIPO_COMP_PERCEPCION = {
+    "f": "F", "fc": "F", "fa": "F", "fac": "F", "factura": "F",
+    "c": "C", "nc": "C", "nota credito": "C", "nota de credito": "C",
+    "d": "D", "nd": "D", "nota debito": "D", "nota de debito": "D",
+    "r": "R", "rc": "R", "recibo": "R",
+    "v": "V", "nv": "V", "nota de venta": "V",
+    "e": "E", "fce": "E", "factura de credito electronica": "E",
+    "h": "H", "nce": "H", "nota de credito electronica": "H",
+    "i": "I", "nde": "I", "nota de debito electronica": "I",
+}
+# Notas de crédito (común y electrónica): base e importe van negativos
+_TIPOS_NOTA_CREDITO = {"C", "H"}
+
+
+def _fecha_ddmmaaaa(fecha) -> str:
+    """Fecha del Excel (Timestamp, datetime, 'AAAA-MM-DD' o 'DD/MM/AAAA') → 'DD/MM/AAAA' (10 chars)."""
+    if hasattr(fecha, "strftime"):
+        return fecha.strftime("%d/%m/%Y")
+    f_str = str(fecha).strip()
+    if len(f_str) >= 10 and '-' in f_str[:10]:  # yyyy-mm-dd
+        parts = f_str[:10].split('-')
+        if len(parts) == 3:
+            return f"{parts[2]}/{parts[1]}/{parts[0]}"
+    return f_str[:10].ljust(10)
+
+
+def generar_arba_desde_excel(df: pd.DataFrame, percibido: bool = False) -> str:
+    """Convierte un DataFrame con formato pre-establecido al TXT posicional ARBA de percepciones.
+
+    Devengado (D7): 71 chars. Percibido (P7, diseño ARBA desde 03/2026): 81 chars, con la fecha de emisión
+    (pos 71-80) antes del tipo de operación; si el Excel no la trae, se usa la fecha de percepción.
+    Las notas de crédito (C/NC y H/NCE) van con base e importe negativos aunque en el Excel estén en positivo.
+    Las líneas terminan en CRLF, también la última.
+    """
     lineas_txt = []
-    
-    col_map = {str(c).lower().strip(): c for c in df.columns}
-    
-    def get_val(row, posible_names, default=""):
-        for name in posible_names:
-            if name in col_map:
-                v = row[col_map[name]]
-                return "" if pd.isna(v) else v
-        return default
+
+    buscar = _buscador_columnas(df)
+    col_tipo = buscar(["tipo comprobante", "tipo"], ["tipo"])
+    col_letra = buscar(["letra"], ["letra"])
+    col_suc = buscar(["sucursal", "suc", "pv", "punto de venta"], ["sucursal", "punto de venta", "pto vta"])
+    col_nro = buscar(["nro comprobante", "numero comprobante", "numero", "nro"], ["comprobante", "numero", "nro"])
+    col_cuit = buscar(["cuit"], ["cuit"])
+    col_emision = buscar(["fecha emision", "fecha de emision"], ["emision"])  # antes que 'fecha'
+    col_fecha = buscar(["fecha", "fecha percepcion", "fecha de percepcion"], ["percepcion", "fecha"])
+    col_base = buscar(["base imponible", "base", "neto"], ["base", "neto"])
+    col_ali = buscar(["alicuota", "tasa"], ["alicuota", "tasa"])
+    col_imp = buscar(["importe percepcion", "percepcion", "importe"], ["percepcion", "importe"])
+
+    def get_val(row, col, default=""):
+        if col is None:
+            return default
+        v = row[col]
+        return "" if pd.isna(v) else v
 
     for _, row in df.iterrows():
-        cuit = get_val(row, ["cuit"])
-        fecha = get_val(row, ["fecha"])
-        tipo = get_val(row, ["tipo comprobante", "tipo"])
-        letra = get_val(row, ["letra"])
-        sucursal = get_val(row, ["sucursal", "suc", "pv"])
-        nro = get_val(row, ["nro comprobante", "numero", "nro"])
-        base = get_val(row, ["base imponible", "base", "neto"])
-        ali = get_val(row, ["alicuota", "tasa"])
-        importe = get_val(row, ["importe percepción", "importe", "percepcion"])
+        cuit = get_val(row, col_cuit)
+        fecha = get_val(row, col_fecha)
+        tipo = get_val(row, col_tipo)
+        letra = get_val(row, col_letra)
+        sucursal = get_val(row, col_suc)
+        nro = get_val(row, col_nro)
+        base = get_val(row, col_base)
+        ali = get_val(row, col_ali)
+        importe = get_val(row, col_imp)
+
+        if not _es_renglon_de_datos(cuit, fecha):
+            continue
 
         cuit_str = str(cuit).replace('-', '').replace('.', '').strip()
         if cuit_str.endswith('0'):
@@ -3197,22 +3280,24 @@ def generar_arba_desde_excel(df: pd.DataFrame) -> str:
         else:
             cuit_formateado = cuit_str.ljust(13)
 
-        if isinstance(fecha, pd.Timestamp):
-            fecha_str = fecha.strftime("%d/%m/%Y")
-        else:
-            f_str = str(fecha).strip()
-            if len(f_str) >= 10 and '-' in f_str[:10]: # yyyy-mm-dd
-                parts = f_str[:10].split('-')
-                if len(parts) == 3:
-                     fecha_str = f"{parts[2]}/{parts[1]}/{parts[0]}"
-                else:
-                     fecha_str = f_str[:10]
-            else:
-                fecha_str = f_str[:10]
-        fecha_str = fecha_str.ljust(10)
+        fecha_str = _fecha_ddmmaaaa(fecha)
+        emision = get_val(row, col_emision)
+        emision_str = _fecha_ddmmaaaa(emision) if str(emision).strip() else fecha_str
 
-        tipo_str = str(tipo).strip()[0:1].upper() if pd.notna(tipo) and str(tipo).strip() else "F"
+        tipo_norm = _normalizar_encabezado(tipo)
+        tipo_str = _TIPO_COMP_PERCEPCION.get(tipo_norm, tipo_norm[0:1].upper() or "F")
         letra_str = str(letra).strip()[0:1].upper() if pd.notna(letra) and str(letra).strip() else "A"
+
+        # Nota de crédito: montos negativos (si en el Excel vinieron en positivo)
+        if tipo_str in _TIPOS_NOTA_CREDITO:
+            def _negativo(v):
+                try:
+                    f = float(str(v).replace(',', '.'))
+                    return -abs(f)
+                except Exception:
+                    return v
+            base = _negativo(base)
+            importe = _negativo(importe)
         
         try:
             suc_val = float(str(sucursal).replace(',','.')) if str(sucursal).strip() else 0
@@ -3276,12 +3361,13 @@ def generar_arba_desde_excel(df: pd.DataFrame) -> str:
             f"{nro_str}"                  
             f"{base_f}"                   
             f"{ali_f}"                    
-            f"{imp_f}"                    
-            f"A"                          
+            f"{imp_f}"
+            f"{emision_str if percibido else ''}"  # P7: pos 71-80 Fecha emisión
+            f"A"
         )
         lineas_txt.append(linea)
-        
-    return "\n".join(lineas_txt)
+
+    return "".join(l + "\r\n" for l in lineas_txt)
 
 
 def _es_retencion_bs_as(nombre: str) -> bool:
@@ -3373,32 +3459,52 @@ def generar_retenciones_arba(movimientos: list, metadata: dict) -> tuple[str, pd
     return "\n".join(lineas_txt), df
 
 
-def generar_retenciones_arba_desde_excel(df: pd.DataFrame) -> str:
-    """Convierte un DataFrame con formato pre-establecido al TXT posicional ARBA Retenciones (67 chars)."""
+def generar_retenciones_arba_desde_excel(df: pd.DataFrame, periodo: str = "") -> str:
+    """Convierte un DataFrame con formato pre-establecido al TXT posicional ARBA Retenciones (67 chars).
+
+    periodo: AAAAMMQ (ej. "2026111"). Si se informa y el número de transacción del Excel es corto
+    (un nro. de comprobante, hasta 7 dígitos), el número de transacción queda periodo + comprobante
+    en 7 dígitos, completado con ceros a 20 (ej. 1431 → 00000020261110001431).
+    Las líneas terminan en CRLF, también la última.
+    """
     lineas_txt = []
-    
-    col_map = {str(c).lower().strip(): c for c in df.columns}
-    
-    def get_val(row, posible_names, default=""):
-        for name in posible_names:
-            if name in col_map:
-                v = row[col_map[name]]
-                return "" if pd.isna(v) else v
-        return default
+    _buscar_col = _buscador_columnas(df)
+
+    col_trans = _buscar_col(["transaccion", "nro transaccion agente", "transaccion agente", "id"],
+                            ["transaccion", "comprobante"])
+    col_cuit = _buscar_col(["cuit"], ["cuit"])
+    col_fecha = _buscar_col(["fecha"], ["fecha"])
+    col_suc = _buscar_col(["sucursal", "suc", "pv"], ["sucursal"])
+    col_base = _buscar_col(["base imponible", "base", "neto"], ["base", "neto"])
+    col_ali = _buscar_col(["alicuota", "tasa"], ["alicuota", "tasa"])
+    col_imp = _buscar_col(["importe retencion", "importe", "retencion", "ret"], ["retencion", "importe"])
+
+    def get_val(row, col, default=""):
+        if col is None:
+            return default
+        v = row[col]
+        return "" if pd.isna(v) else v
 
     for _, row in df.iterrows():
-        nro_trans = get_val(row, ["transaccion", "nro transaccion agente", "transaccion agente", "id"])
-        cuit = get_val(row, ["cuit"])
-        fecha = get_val(row, ["fecha"])
-        sucursal = get_val(row, ["sucursal", "suc", "pv"])
-        base = get_val(row, ["base imponible", "base", "neto"])
-        ali = get_val(row, ["alicuota", "tasa"])
-        importe = get_val(row, ["importe retencion", "importe", "retencion", "ret"])
+        nro_trans = get_val(row, col_trans)
+        cuit = get_val(row, col_cuit)
+        fecha = get_val(row, col_fecha)
+        sucursal = get_val(row, col_suc) or 1  # sin columna de sucursal, o vacía: 00001
+        base = get_val(row, col_base)
+        ali = get_val(row, col_ali)
+        importe = get_val(row, col_imp)
+
+        # Renglones que no son retenciones (TOTAL, vacíos): sin CUIT o sin fecha válida
+        if not _es_renglon_de_datos(cuit, fecha):
+            continue
 
         try:
-            nro_str = str(int(float(nro_trans))).zfill(20)[:20] if str(nro_trans).strip() else "0".zfill(20)
+            nro_num = str(int(float(nro_trans))) if str(nro_trans).strip() else "0"
         except Exception:
-            nro_str = "0".zfill(20)
+            nro_num = "0"
+        if periodo and nro_num != "0" and len(nro_num) <= 7:
+            nro_num = f"{periodo}{nro_num.zfill(7)}"
+        nro_str = nro_num.zfill(20)[:20]
 
         cuit_str = str(cuit).replace('-', '').replace('.', '').strip()
         if cuit_str.endswith('.0') and len(cuit_str) == 13: cuit_str = cuit_str[:-2]
@@ -3463,11 +3569,137 @@ def generar_retenciones_arba_desde_excel(df: pd.DataFrame) -> str:
             f"{sucursal_str}"                 
             f"{fecha_str}"                
             f"{ali_f}"             
-            f"{base_f}"                  
+            f"{base_f}"
         )
         lineas_txt.append(linea)
-        
-    return "\n".join(lineas_txt)
+
+    return "".join(l + "\r\n" for l in lineas_txt)
+
+
+def _crear_plantilla_arba(hoja: str, columnas: list, instrucciones: list, ejemplos: list) -> bytes:
+    """Excel vacío para cargar datos y generar el ZIP de ARBA desde la app.
+
+    hoja: nombre de la hoja 1 (la que lee la app), con encabezados y 500 renglones con formato.
+    columnas: [(encabezado, ancho, formato_numero)].
+    instrucciones: [(columna, explicación)] para la hoja 'Instrucciones'.
+    ejemplos: renglones de ejemplo (mismo orden que columnas), también en 'Instrucciones'.
+    """
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = hoja
+
+    relleno = PatternFill("solid", fgColor="1F4E78")
+    borde = Border(bottom=Side(style="thin", color="999999"))
+    for i, (titulo, ancho, formato) in enumerate(columnas, start=1):
+        celda = ws.cell(row=1, column=i, value=titulo)
+        celda.font = Font(bold=True, color="FFFFFF")
+        celda.fill = relleno
+        celda.alignment = Alignment(horizontal="center", vertical="center")
+        celda.border = borde
+        ws.column_dimensions[get_column_letter(i)].width = ancho
+        for fila in range(2, 502):
+            ws.cell(row=fila, column=i).number_format = formato
+    ws.freeze_panes = "A2"
+    ws.row_dimensions[1].height = 20
+
+    ins = wb.create_sheet("Instrucciones")
+    ins.cell(row=1, column=1, value="Columna").font = Font(bold=True)
+    ins.cell(row=1, column=2, value="Qué cargar").font = Font(bold=True)
+    fila = 2
+    for a, b in instrucciones:
+        ins.cell(row=fila, column=1, value=a).font = Font(bold=(a == "Importante"))
+        ins.cell(row=fila, column=2, value=b).alignment = Alignment(wrap_text=True, vertical="top")
+        fila += 1
+
+    fila += 1
+    ins.cell(row=fila, column=1, value="Ejemplo").font = Font(bold=True)
+    fila += 1
+    for i, (titulo, ancho, formato) in enumerate(columnas, start=1):
+        ins.cell(row=fila, column=i, value=titulo).font = Font(bold=True)
+        for k, ejemplo in enumerate(ejemplos, start=1):
+            c = ins.cell(row=fila + k, column=i, value=ejemplo[i - 1])
+            if formato != "@":
+                c.number_format = formato
+    for i, (_, ancho, _) in enumerate(columnas, start=1):
+        ins.column_dimensions[get_column_letter(i)].width = max(ancho, 20 if i == 1 else 0)
+    ins.column_dimensions["B"].width = 90
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def crear_plantilla_retenciones_arba() -> bytes:
+    """Plantilla para generar_retenciones_arba_desde_excel (diseño A-122R)."""
+    from datetime import datetime
+    columnas = [
+        ("Fecha", 13, "DD/MM/YYYY"),
+        ("Nro. comprobante", 18, "0"),
+        ("CUIT retenido", 16, "@"),
+        ("Alícuota (%)", 13, "0.00"),
+        ("Base imponible", 18, "#,##0.00"),
+        ("Retención", 16, "#,##0.00"),
+        ("Sucursal", 10, "0"),
+    ]
+    instrucciones = [
+        ("Fecha", "Fecha de la retención (ej. 02/11/2026)."),
+        ("Nro. comprobante", "Número de la retención (ej. 1431). En el TXT queda período + número: 00000020261110001431."),
+        ("CUIT retenido", "CUIT del proveedor retenido, con o sin guiones."),
+        ("Alícuota (%)", "En porcentaje: 0,90 para 0,90 %; 2,50 para 2,50 %."),
+        ("Base imponible", "Monto sobre el que se calculó la retención."),
+        ("Retención", "Importe retenido (opcional; sirve de control de la alícuota)."),
+        ("Sucursal", "Opcional. Si queda vacía se informa 00001."),
+        ("", ""),
+        ("Importante", "Cargar los datos en la hoja 'Retenciones' desde el renglón 2. Se puede agregar un renglón TOTAL al final: la app lo saltea."),
+        ("", "En la app: Retenciones ARBA → subir este Excel → período, quincena, CUIT del agente, actividad y lote → Generar."),
+    ]
+    ejemplos = [[datetime(2026, 11, 2), 1431, "30-52539008-6", 0.90, 693435.58, 6240.92, 1]]
+    return _crear_plantilla_arba("Retenciones", columnas, instrucciones, ejemplos)
+
+
+def crear_plantilla_percepciones_arba() -> bytes:
+    """Plantilla para generar_arba_desde_excel (percepciones D7 de 71 caracteres o P7 de 81)."""
+    from datetime import datetime
+    columnas = [
+        ("Fecha percepción", 13, "DD/MM/YYYY"),
+        ("Fecha emisión", 13, "DD/MM/YYYY"),
+        ("Tipo comprobante", 12, "@"),
+        ("Letra", 8, "@"),
+        ("Punto de venta", 10, "0"),
+        ("Nro. comprobante", 16, "0"),
+        ("CUIT", 16, "@"),
+        ("Base imponible", 18, "#,##0.00"),
+        ("Alícuota (%)", 13, "0.00"),
+        ("Percepción", 16, "#,##0.00"),
+    ]
+    instrucciones = [
+        ("Fecha percepción", "Fecha de la percepción (ej. 05/11/2026). Tiene que ser del período que se declara."),
+        ("Fecha emisión", "Sólo para el método Percibido (P7): fecha de la factura; igual a la de percepción o hasta 1 año anterior. "
+                          "Si queda vacía se usa la fecha de percepción. En Devengado (D7) no se informa."),
+        ("Tipo comprobante", "FC (factura), NC (nota de crédito), ND (nota de débito), RC (recibo), NV (nota de venta), "
+                             "FCE (factura de crédito electrónica), NCE / NDE (nota de crédito / débito electrónica). "
+                             "También la letra de ARBA: F, C, D, R, V, E, H, I."),
+        ("Letra", "Letra del comprobante: A, B, C… Si queda vacía se informa A."),
+        ("Punto de venta", "Número de punto de venta (ej. 3 → 00003)."),
+        ("Nro. comprobante", "Número del comprobante sin el punto de venta (ej. 1520 → 00001520)."),
+        ("CUIT", "CUIT del cliente percibido, con o sin guiones."),
+        ("Base imponible", "Neto gravado sobre el que se calculó la percepción. Las NC en positivo: la app les pone el signo negativo."),
+        ("Alícuota (%)", "En porcentaje: 1,50 para 1,50 %; 3,00 para 3 %."),
+        ("Percepción", "Importe percibido. Las NC en positivo: la app les pone el signo negativo."),
+        ("", ""),
+        ("Importante", "Cargar los datos en la hoja 'Percepciones' desde el renglón 2. Se puede agregar un renglón TOTAL al final: la app lo saltea."),
+        ("", "En la app: Percepciones ARBA → subir este Excel → período, quincena, CUIT del agente y método "
+             "(Devengado D7 mensual / Percibido P7 mensual o quincenal) → Generar."),
+    ]
+    ejemplos = [
+        [datetime(2026, 11, 5), datetime(2026, 11, 5), "FC", "A", 3, 1520, "30-71234567-8", 250000.00, 1.50, 3750.00],
+        [datetime(2026, 11, 9), datetime(2026, 10, 28), "NC", "A", 3, 87, "30-71234567-8", 20000.00, 1.50, 300.00],
+    ]
+    return _crear_plantilla_arba("Percepciones", columnas, instrucciones, ejemplos)
 
 
 def seleccionar_archivo() -> Path:
